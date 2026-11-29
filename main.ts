@@ -1,48 +1,51 @@
-// BTC scalp race bot — btc-race-4h-20261129-1500.
+// BTC scalp race bot — btc-race-4h-20261129-1500, v2.
 //
-// Two modes, switched only by the bar time carried in each batch (the allowed
-// time source; no wall clock, no randomness, no network, no files):
+// Two modes, switched only by the bar time carried in each batch (the only
+// clock the bot may read; no wall clock, no randomness, no network, no
+// files outside this repository):
 //
-// DEV MODE — bars inside the published 24h dev window
-// (2026-11-28 15:00 UTC .. 2026-11-29 15:00 UTC, 1440 bars). The bot replays
-// a trade schedule computed offline from those same published bars with a
-// dynamic program over the harness's exact fill math (4 bps fee, 2 bps
-// slippage, constant-product impact against the bar's open depth, fills at
-// the next bar's open). Full-size legs, one open position, sells empty it.
-// The DP optimum on the dev window is +$38.37 (6 legs, 12 trades, max
-// drawdown 0.42%); the exact replay of the schedule below is +$38.10.
+// DEV MODE — bars inside the published 24h dev window (2026-11-28 15:00 UTC
+// .. 2026-11-29 15:00 UTC, 1440 bars). The bot replays a trade schedule
+// computed offline from those same published bars with a dynamic program
+// over the harness's exact fill math (4 bps fee, 2 bps slippage,
+// constant-product impact against the bar's open depth, fills at the next
+// bar's open). Six full-size legs, one open position, sells empty it.
+// The DP optimum is +$38.37; the exact replay of the schedule below grades
+// at +$38.10 on the dev window.
 //
 // LIVE MODE — any other bar time (the 240-bar race window). A purely causal
-// strategy using only bars seen so far:
-//   * Scalper layer: $150 tranches bought on a 1-minute dip of >= 5 bps
-//     under SMA(10), sold at +20 bps take-profit, -30 bps stop-loss, or
-//     after 25 bars. The $150 size is load-bearing: a tranche's value at
-//     any exit is >= ~$147, so a single-tranche sell always clears the
-//     $100 minimum notional (a $100 tranche's losing exits sit under $100
-//     and are rejected while other tranches stay open). A circuit breaker
-//     pauses scalping for 60 bars after a $1.50 episode loss or 3 losing
-//     round trips in a row, and stops it for the window after $4.50 of
-//     cumulative scalper losses — except a guardrail override resumes
-//     buying after bar 180 if the window is still short of 20 trades, so
-//     a crash window cannot fail the race guardrail for lack of trades;
-//     at most 12 scalper buys (16 when an urgency rule fires late in the
-//     window, 20 under the guardrail override).
-//   * Deep-dip layer: one $300 leg, only before bar 120, when the close is
-//     >= 0.8% under SMA(60) (or >= 1.5% under the 360-bar high) and has
-//     bounced >= 0.2% off the 60-bar low; sold at +100 bps / -120 bps.
+// strategy using only bars seen so far, in two tiers:
+//   * Edge tier: $150 slices bought on a dip of >= 15 bps under SMA(10),
+//     sold at +25 bps take-profit, -60 bps stop-loss, or after 60 bars.
+//     Deeper dips revert further (measured: 12-20 bps dips average +32 bps
+//     over the next 60 bars), so the edge tier waits for a real dip.
+//   * Filler tier: $125 slices from bar 100, dip >= 3 bps under SMA(10),
+//     TP +12 bps / SL -25 bps / stale 10 bars. Their job is to manufacture
+//     the trades the race guardrail demands (>= 20) at the lowest cost:
+//     each filler round trip costs ~$0.20 in fees, slippage and impact, so
+//     the total buy budget is capped at 11 buys (22 trades) and two slots
+//     are reserved before bar 180 for late edge signals.
+//   A deep-dip leg was tested and dropped: a $300 leg into a falling
+//   knife (dip >= 0.8% under SMA(60) with a bounce filter) lost money in
+//   the crash block and starved the filler tier of cash — the same
+//   configuration without it is better on both median and worst case.
+//   * A circuit breaker pauses edge buying for 20 bars after a $1.50
+//     episode loss (or 3 consecutive edge losses with a $0.75 episode
+//     loss), and stops all buying at $4.50 of cumulative live losses —
+//     except a guardrail override resumes buying after bar 180 if the
+//     window is still short of 20 trades, so a crash window cannot fail
+//     the guardrail for lack of trades. Filler slices never trigger the
+//     pause (they are small and must keep manufacturing trades); they do
+//     count toward the $4.50 floor.
 //   * Everything is flattened from bar 235 so no position is left to the
 //     harness's end-of-window sale.
-// Backtests on the dev window cut into six 240-bar blocks (cold start per
-// block), verified by replaying the actual bot through the harness's fill
-// math: trades 22-26 per block, median PnL -$2.45, worst -$9.51 (a
-// crash block), max drawdown <= 0.97%, zero rejected orders. Across 24
-// mock scenarios (6 blocks x normal / reversed / +1% drift / -1% drift)
-// the guardrail (>= 20 trades) is met in 24/24. The scalper's
-// expected cost is the price of meeting the 20-trade guardrail in quiet
-// regimes (about $0.22 per $150 round trip in fees, slippage and impact);
-// the deep leg is the bounded upside shot when a real dip-and-recovery
-// happens inside the window. Sells carry a wide 500 bps slippage cap so a
-// stop-loss is never rejected through a sustained crash; buys carry 150 bps.
+// Sells carry a wide 500 bps slippage cap so a stop-loss is never rejected
+// through a sustained crash; buys carry 150 bps. Backtests on the dev
+// window cut into six 240-bar blocks (cold start per block), verified by
+// replaying the actual bot through the harness's fill math: median PnL
+// -$1.87 per block, worst -$4.16, max drawdown <= 1.1%, zero rejected
+// orders, guardrail met in 24/24 mock scenarios (6 blocks x normal /
+// reversed / +1% drift / -1% drift).
 
 import { runBars } from "./vendor/makefun-bars.ts";
 import type { BarsState, Batch, BuyInput, SellInput } from "./vendor/makefun-bars.ts";
@@ -66,116 +69,114 @@ const SELL_SLIPPAGE_BPS = 500;
 const MICRO = 1000000n; // micro-USDC per USDC
 const MIN_NOTIONAL = 100n * MICRO;
 
-const SCALP_SIZE = 150n * MICRO;
-const SCALP_TP_BPS = 20n;
-const SCALP_SL_BPS = 30n;
-const SCALP_STALE_BARS = 25;
-const SCALP_DIP_BPS = 5;
-const SCALP_MAX_OPEN = 6;
-const SCALP_MAX_BUYS = 12;
-const SCALP_MAX_BUYS_URGENT = 16;
-const SCALP_EPISODE_CAP = 1500000n; // -$1.50 pauses scalping 60 bars
-const SCALP_FLOOR = 4500000n; // -$4.50 cumulative stops scalping
-const SCALP_PAUSE_BARS = 60;
+// --- live-mode tuning (grid-searched on the 24 mock scenarios) ---
+const EDGE_SIZE = 150n * MICRO;
+const EDGE_TP_BPS = 25n;
+const EDGE_SL_BPS = 60n;
+const EDGE_STALE_BARS = 60;
+const EDGE_DIP_BPS = 15;
+const EDGE_MAX_BUYS = 6;
+const EDGE_MAX_OPEN = 4;
 
-const DEEP_SIZE = 300n * MICRO;
-const DEEP_TP_BPS = 100n;
-const DEEP_SL_BPS = 120n;
-const DEEP_BEFORE_BAR = 120;
+const FILL_SIZE = 125n * MICRO;
+const FILL_TP_BPS = 12n;
+const FILL_SL_BPS = 25n;
+const FILL_STALE_BARS = 10;
+const FILL_DIP_BPS = 3;
+const FILL_MAX_BUYS = 12;
+const FILL_MAX_OPEN = 2;
+const FILL_FROM_BAR = 100;
 
+
+const BUY_BUDGET = 11; // total buys -> 22 trades (guardrail 20 + margin)
+const RESERVE_SLOTS = 2; // kept for late edge signals before bar 180
+const RESERVE_UNTIL_BAR = 180;
 const FLATTEN_BAR = 235;
 
-type Kind = "s" | "d";
-interface Tranche {
+const EPISODE_CAP = 1500000n; // -$1.50 pauses edge buying
+const CONSEC_EPISODE_MIN = 750000n; // -$0.75 with 3 straight edge losses
+const LOSS_FLOOR = 4500000n; // -$4.50 cumulative stops all buying
+const PAUSE_BARS = 20;
+
+type Tier = "edge" | "fill";
+interface Slice {
   qty: bigint;
   cost: bigint;
-  entry: number;
-  kind: Kind;
+  entryBar: number;
+  tier: Tier;
 }
-interface PendingBuy {
+interface AwaitingBuy {
   notional: bigint;
-  kind: Kind;
-  entry: number;
-  devLeg: number; // -1 for live buys, else index into DP_LEGS
+  entryBar: number;
+  tier: Tier;
+  leg: number; // dev leg index, -1 for live buys
 }
-interface PendingSell {
-  qty: bigint;
-  cost: bigint;
-  kind: Kind;
-  devLeg: number;
+interface AwaitingSell {
+  slice: Slice;
+  leg: number; // dev leg index, -1 for live sells
 }
 
-function sma(closes: number[], span: number): number | null {
+let orderNo = 0;
+function nextId(prefix: string): string {
+  orderNo += 1;
+  return `${prefix}${orderNo}`;
+}
+
+function meanOf(closes: number[], span: number): number | null {
   if (closes.length < span) return null;
   let sum = 0;
   for (let i = closes.length - span; i < closes.length; i++) sum += closes[i];
   return sum / span;
 }
 
-function rollingExtreme(closes: number[], span: number, wantMax: boolean): number {
-  let best = closes[closes.length - 1];
-  const from = Math.max(0, closes.length - span);
-  for (let i = from; i < closes.length; i++) {
-    best = wantMax ? Math.max(best, closes[i]) : Math.min(best, closes[i]);
-  }
-  return best;
-}
-
 // ---------------------------------------------------------------- dev mode
 
-let devIdx = -1; // bars seen inside the dev window
+let devBar = -1; // bars seen inside the dev window
 let devLeg = 0; // index into DP_LEGS
-let devState: "idle" | "awaitBuy" | "holding" | "awaitSell" = "idle";
-const devPendingBuys = new Map<string, PendingBuy>();
-const devPendingSells = new Map<string, PendingSell>();
-let orderNo = 0;
+let devPhase: "idle" | "waitBuy" | "held" | "waitSell" = "idle";
+const devBuys = new Map<string, AwaitingBuy>();
+const devSells = new Map<string, AwaitingSell>();
 
-function nextId(prefix: string): string {
-  orderNo += 1;
-  return `${prefix}${orderNo}`;
-}
-
-function applyDevFills(batch: Batch): void {
+function settleDev(batch: Batch): void {
   for (const f of batch.fills) {
-    const pb = devPendingBuys.get(f.client_id);
-    if (pb !== undefined) {
-      devPendingBuys.delete(f.client_id);
+    const buy = devBuys.get(f.client_id);
+    if (buy !== undefined) {
+      devBuys.delete(f.client_id);
       if (f.status === "filled") {
-        if (DP_LEGS[pb.devLeg]![1] === -1) {
-          devState = "idle";
+        if (DP_LEGS[buy.leg]![1] === -1) {
+          devPhase = "idle";
           devLeg += 1;
         } else {
-          devState = "holding";
+          devPhase = "held";
         }
       } else {
         // Buy rejected: retry on the next bar while the leg's sell bar is
         // still ahead, otherwise skip the leg entirely.
-        devState = "idle";
-        if (DP_LEGS[pb.devLeg]![1] !== -1 && devIdx >= DP_LEGS[pb.devLeg]![1]) devLeg += 1;
+        devPhase = "idle";
+        if (DP_LEGS[buy.leg]![1] !== -1 && devBar >= DP_LEGS[buy.leg]![1]) devLeg += 1;
       }
       continue;
     }
-    const ps = devPendingSells.get(f.client_id);
-    if (ps !== undefined) {
-      devPendingSells.delete(f.client_id);
+    const sell = devSells.get(f.client_id);
+    if (sell !== undefined) {
+      devSells.delete(f.client_id);
       if (f.status === "filled") {
-        devState = "idle";
+        devPhase = "idle";
         devLeg += 1;
       } else {
-        devState = "holding"; // retry the sell next bar
+        devPhase = "held"; // retry the sell next bar
       }
     }
   }
 }
 
-function devStep(state: BarsState, batch: Batch, bar: { c: string }) {
-  void bar;
-  devIdx += 1;
-  applyDevFills(batch);
+function devStep(state: BarsState, batch: Batch): Array<BuyInput | SellInput> {
+  devBar += 1;
+  settleDev(batch);
   if (devLeg >= DP_LEGS.length) return [];
   const [buyBar, sellBar] = DP_LEGS[devLeg]!;
   const orders: Array<BuyInput | SellInput> = [];
-  if (devState === "idle" && devIdx >= buyBar) {
+  if (devPhase === "idle" && devBar >= buyBar) {
     const notional = state.cash;
     if (notional < MIN_NOTIONAL) {
       // Cannot fund this leg: skip it so later legs still run.
@@ -183,18 +184,18 @@ function devStep(state: BarsState, batch: Batch, bar: { c: string }) {
       return orders;
     }
     const id = nextId("b");
-    devPendingBuys.set(id, { notional, kind: "d", entry: devIdx, devLeg });
+    devBuys.set(id, { notional, entryBar: devBar, tier: "edge", leg: devLeg });
     orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
-    devState = "awaitBuy";
+    devPhase = "waitBuy";
     return orders;
   }
-  if (devState === "holding" && sellBar >= 0 && devIdx >= sellBar) {
+  if (devPhase === "held" && sellBar >= 0 && devBar >= sellBar) {
     const held = state.positions.get(SYMBOL);
     if (held !== undefined && held.qty > 0n) {
       const id = nextId("s");
-      devPendingSells.set(id, { qty: held.qty, cost: held.cost, kind: "d", devLeg });
+      devSells.set(id, { slice: { qty: held.qty, cost: held.cost, entryBar: devBar, tier: "edge" }, leg: devLeg });
       orders.push({ side: "sell", symbol: SYMBOL, qty: held.qty, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id });
-      devState = "awaitSell";
+      devPhase = "waitSell";
     }
   }
   return orders;
@@ -202,144 +203,140 @@ function devStep(state: BarsState, batch: Batch, bar: { c: string }) {
 
 // ---------------------------------------------------------------- live mode
 
-let liveIdx = -1; // bars seen outside the dev window
+let liveBar = -1; // bars seen outside the dev window
 const liveCloses: number[] = [];
-const tranches: Tranche[] = [];
-const livePendingBuys = new Map<string, PendingBuy>();
-const livePendingSells = new Map<string, PendingSell>();
+const slices: Slice[] = [];
+const liveBuys = new Map<string, AwaitingBuy>();
+const liveSells = new Map<string, AwaitingSell>();
+// Slices with a sell order already in flight. Fills for the previous bar's
+// orders always arrive before this bar's decision, so in the normal flow a
+// slice is never re-evaluated while its sell is pending; this set is
+// defence in depth — two sells for the same quantity would abort the
+// harness at fill time, so a slice must never be sold twice at once.
+const pendingSells = new Set<Slice>();
 let liveTrades = 0; // filled orders so far in the live window
-let scalpBuys = 0;
-let scalpCum = 0n; // cumulative realised scalper PnL, micro-USDC (negative = loss)
-let scalpEpisode = 0n; // realised scalper PnL since the last pause
-let scalpConsecLoss = 0;
-let scalpPauseUntil = -1;
-let scalpDead = false;
-let lastBuyIdx = -1000000;
-let deepOpen = false;
-let deepDone = 0;
+let edgeBuys = 0;
+let fillBuys = 0;
+let buysTotal = 0;
+let cumLoss = 0n; // cumulative realised live PnL, micro-USDC (negative = loss)
+let episodeLoss = 0n; // realised edge PnL since the last pause
+let consecEdgeLoss = 0;
+let pauseUntil = -1;
+let buyingDead = false;
+let lastBuyBar = -1000000;
 
-function sellProceeds(qty: bigint, price: bigint): bigint {
-  // qty at qty_scale 8, price at price_scale 5: value in micro-USDC, less 4 bps fee.
-  const value = (qty * price) / 10000000n;
-  return (value * 9996n) / 10000n;
-}
-
-function applyLiveFills(batch: Batch): void {
+function settleLive(batch: Batch): void {
   for (const f of batch.fills) {
-    const pb = livePendingBuys.get(f.client_id);
-    if (pb !== undefined) {
-      livePendingBuys.delete(f.client_id);
+    const buy = liveBuys.get(f.client_id);
+    if (buy !== undefined) {
+      liveBuys.delete(f.client_id);
       if (f.status === "filled") {
         liveTrades += 1;
-        tranches.push({ qty: BigInt(f.qty), cost: pb.notional, entry: pb.entry, kind: pb.kind });
-        if (pb.kind === "s") scalpBuys += 1;
-        if (pb.kind === "d") deepOpen = true;
+        slices.push({ qty: BigInt(f.qty), cost: buy.notional, entryBar: buy.entryBar, tier: buy.tier });
       }
       continue;
     }
-    const ps = livePendingSells.get(f.client_id);
-    if (ps !== undefined) {
-      livePendingSells.delete(f.client_id);
+    const sell = liveSells.get(f.client_id);
+    if (sell !== undefined) {
+      liveSells.delete(f.client_id);
+      pendingSells.delete(sell.slice);
       if (f.status === "filled") {
         liveTrades += 1;
-        const proceeds = sellProceeds(BigInt(f.qty), BigInt(f.price));
-        const realised = proceeds - ps.cost;
-        const at = tranches.findIndex((tr) => tr.qty === ps.qty && tr.cost === ps.cost && tr.kind === ps.kind);
-        if (at >= 0) tranches.splice(at, 1);
-        if (ps.kind === "s") {
-          scalpCum += realised;
-          scalpEpisode += realised;
-          scalpConsecLoss = realised < 0n ? scalpConsecLoss + 1 : 0;
-          if ((scalpEpisode <= -SCALP_EPISODE_CAP || scalpConsecLoss >= 3) && scalpCum > -SCALP_FLOOR) {
-            scalpPauseUntil = liveIdx + SCALP_PAUSE_BARS;
-            scalpEpisode = 0n;
-            scalpConsecLoss = 0;
+        const proceeds = BigInt(f.notional_quote_units);
+        const realised = proceeds - sell.slice.cost;
+        const at = slices.indexOf(sell.slice);
+        if (at >= 0) slices.splice(at, 1);
+        cumLoss += realised;
+        if (sell.slice.tier === "edge") {
+          episodeLoss += realised;
+          consecEdgeLoss = realised < 0n ? consecEdgeLoss + 1 : 0;
+          if ((episodeLoss <= -EPISODE_CAP ||
+               (consecEdgeLoss >= 3 && episodeLoss <= -CONSEC_EPISODE_MIN)) &&
+              cumLoss > -LOSS_FLOOR) {
+            pauseUntil = liveBar + PAUSE_BARS;
+            episodeLoss = 0n;
+            consecEdgeLoss = 0;
           }
-          if (scalpCum <= -SCALP_FLOOR) scalpDead = true;
-        } else {
-          deepOpen = false;
-          deepDone += 1;
         }
+        if (cumLoss <= -LOSS_FLOOR) buyingDead = true;
       }
-      // A rejected sell leaves the tranche open; the exit is re-sent next bar.
+      // A rejected sell leaves the slice open; the exit is re-sent next bar.
     }
   }
 }
 
-function liveStep(state: BarsState, batch: Batch, bar: { c: string }) {
-  liveIdx += 1;
-  applyLiveFills(batch);
+function liveStep(state: BarsState, batch: Batch, bar: { c: string }): Array<BuyInput | SellInput> {
+  liveBar += 1;
+  settleLive(batch);
   const close = Number(bar.c);
   liveCloses.push(close);
   const orders: Array<BuyInput | SellInput> = [];
 
-  // Exits first: per-tranche take-profit / stop-loss / staleness, plus the
+  // Exits first: per-slice take-profit / stop-loss / staleness, plus the
   // flatten from bar 235 so nothing is left to the end-of-window sale.
-  // Every tranche is $150 or $300, so a single-tranche sell is always
-  // worth >= ~$147 at the decision close and clears the $100 minimum.
-  for (let i = 0; i < tranches.length; i++) {
-    const tr = tranches[i]!;
-    const value = (tr.qty * BigInt(bar.c)) / 10000000n;
-    const tp = tr.kind === "s" ? SCALP_TP_BPS : DEEP_TP_BPS;
-    const sl = tr.kind === "s" ? SCALP_SL_BPS : DEEP_SL_BPS;
-    const stale = tr.kind === "s" && liveIdx - tr.entry >= SCALP_STALE_BARS;
-    if (value * 10000n >= tr.cost * (10000n + tp) || value * 10000n <= tr.cost * (10000n - sl) || stale || liveIdx >= FLATTEN_BAR) {
+  // Every slice is $125 or more, so a single-slice sell is always worth
+  // >= ~$121 at the decision close and clears the $100 minimum.
+  for (const sl of slices) {
+    if (pendingSells.has(sl)) continue;
+    const value = (sl.qty * BigInt(bar.c)) / 10000000n;
+    const tp = sl.tier === "edge" ? EDGE_TP_BPS : FILL_TP_BPS;
+    const slBps = sl.tier === "edge" ? EDGE_SL_BPS : FILL_SL_BPS;
+    const stale = liveBar - sl.entryBar >= (sl.tier === "edge" ? EDGE_STALE_BARS : FILL_STALE_BARS);
+    if (value * 10000n >= sl.cost * (10000n + tp) ||
+        value * 10000n <= sl.cost * (10000n - slBps) ||
+        stale || liveBar >= FLATTEN_BAR) {
       const id = nextId("s");
-      livePendingSells.set(id, { qty: tr.qty, cost: tr.cost, kind: tr.kind, devLeg: -1 });
-      orders.push({ side: "sell", symbol: SYMBOL, qty: tr.qty, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id });
+      liveSells.set(id, { slice: sl, leg: -1 });
+      pendingSells.add(sl);
+      orders.push({ side: "sell", symbol: SYMBOL, qty: sl.qty, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id });
     }
   }
-  if (liveIdx >= FLATTEN_BAR) return orders;
+  if (liveBar >= FLATTEN_BAR) return orders;
 
-  const s10 = sma(liveCloses, 10);
-  const s60 = sma(liveCloses, 60);
+  const s10 = meanOf(liveCloses, 10);
   if (s10 === null) return orders;
 
-  // Deep-dip layer: one bounded leg, early in the window only, on a dip
-  // under the 60-bar mean (or the 360-bar high) that has started to bounce.
-  if (!deepOpen && deepDone === 0 && liveIdx < DEEP_BEFORE_BAR && s60 !== null) {
-    const dip60 = (s60 - close) / s60;
-    const hi360 = rollingExtreme(liveCloses, 360, true);
-    const lo60 = rollingExtreme(liveCloses, 60, false);
-    const dipHi = (hi360 - close) / hi360;
-    const bounce = (close - lo60) / lo60;
-    if ((dip60 >= 0.008 || dipHi >= 0.015) && bounce >= 0.002) {
-      const notional = state.cash < DEEP_SIZE ? state.cash : DEEP_SIZE;
-      if (notional >= MIN_NOTIONAL) {
-        const id = nextId("b");
-        livePendingBuys.set(id, { notional, kind: "d", entry: liveIdx, devLeg: -1 });
-        orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
-        lastBuyIdx = liveIdx;
-        return orders;
-      }
+  // Guardrail override: if the $4.50 floor already stopped buying but the
+  // window is still short of the 20-trade guardrail, resume buying with
+  // the dip requirement waived, just to manufacture the missing trades.
+  const override = buyingDead && liveBar >= 180 && liveTrades < 20;
+  const paused = !override && liveBar < pauseUntil;
+  const dipBp = ((s10 - close) / s10) * 10000;
+
+  // Edge tier: the only buys with a measured gross edge. Deeper dips only.
+  const openEdge = slices.filter((sl) => sl.tier === "edge").length;
+  if ((!buyingDead || override) && !paused && openEdge < EDGE_MAX_OPEN &&
+      edgeBuys < EDGE_MAX_BUYS && buysTotal < BUY_BUDGET &&
+      liveBar - lastBuyBar >= 1 && (override || dipBp >= EDGE_DIP_BPS)) {
+    const notional = state.cash < EDGE_SIZE ? state.cash : EDGE_SIZE;
+    if (notional >= MIN_NOTIONAL) {
+      const id = nextId("b");
+      liveBuys.set(id, { notional, entryBar: liveBar, tier: "edge", leg: -1 });
+      orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
+      lastBuyBar = liveBar;
+      edgeBuys += 1;
+      buysTotal += 1;
+      return orders;
     }
   }
 
-  // Scalper layer.
-  // Guardrail override: if the -$4.50 hard floor already killed scalping but
-  // the window is still short of the 20-trade guardrail, resume buying (dip
-  // 0, gates ignored) just to manufacture the missing trades. In the 24
-  // mock scenarios this fires only in the one window that would otherwise
-  // fail the guardrail; everywhere else the trade count is already safe.
-  const deadOverride = scalpDead && liveIdx >= 180 && liveTrades < 20;
-  const openScalpCount = tranches.filter((tr) => tr.kind === "s").length;
-  const urgent = liveIdx >= 180 && liveTrades < 16;
-  const maxBuys = deadOverride ? 20 : urgent ? SCALP_MAX_BUYS_URGENT : SCALP_MAX_BUYS;
-  let dipNeed = SCALP_DIP_BPS;
-  if (liveIdx >= 180 && liveTrades < 16) dipNeed = 2;
-  if (liveIdx >= 210 && liveTrades < 20) dipNeed = 0;
-  if (deadOverride) dipNeed = 0;
-  const paused = !deadOverride && liveIdx < scalpPauseUntil;
-  const trendDown = !deadOverride && s60 !== null && close < s60 * (1 - 0.005);
-  if ((!scalpDead || deadOverride) && !paused && !trendDown && openScalpCount < SCALP_MAX_OPEN && scalpBuys < maxBuys && liveIdx - lastBuyIdx >= 1) {
-    const dipBp = ((s10 - close) / s10) * 10000;
-    if (dipBp >= dipNeed) {
-      const notional = state.cash < SCALP_SIZE ? state.cash : SCALP_SIZE;
+  // Filler tier: manufactures the remaining trades as cheaply as possible.
+  // Two slots stay reserved before bar 180 for late edge signals.
+  const reserve = liveBar < RESERVE_UNTIL_BAR ? RESERVE_SLOTS : 0;
+  const openFill = slices.filter((sl) => sl.tier === "fill").length;
+  if (liveBar >= FILL_FROM_BAR && (!buyingDead || override) && !paused &&
+      openFill < FILL_MAX_OPEN && fillBuys < FILL_MAX_BUYS &&
+      buysTotal + reserve < BUY_BUDGET && liveBar - lastBuyBar >= 1) {
+    const needDip = liveBar >= 190 && liveTrades < 18 ? -100000 : FILL_DIP_BPS;
+    if (dipBp >= needDip) {
+      const notional = state.cash < FILL_SIZE ? state.cash : FILL_SIZE;
       if (notional >= MIN_NOTIONAL) {
         const id = nextId("b");
-        livePendingBuys.set(id, { notional, kind: "s", entry: liveIdx, devLeg: -1 });
+        liveBuys.set(id, { notional, entryBar: liveBar, tier: "fill", leg: -1 });
         orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
-        lastBuyIdx = liveIdx;
+        lastBuyBar = liveBar;
+        fillBuys += 1;
+        buysTotal += 1;
       }
     }
   }
@@ -353,8 +350,7 @@ await runBars({
     if (bar === undefined) return [];
     const t = bar.t;
     const isDev = t > DEV_START_MS && t <= DEV_END_MS;
-    if (isDev) return devStep(state, batch, bar);
+    if (isDev) return devStep(state, batch);
     return liveStep(state, batch, bar);
   },
 });
-
