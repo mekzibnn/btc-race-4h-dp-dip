@@ -10,10 +10,13 @@
 //   ($2 steps, 575 levels) plus a hill-climb on the exact replay
 //   (single-event amount/bar moves, leg adds/removes, sell transfers,
 //   paired-leg shifts, wide shifts, block swaps, random kicks) to a
-//   strict local optimum. Exact-replay dev numbers (kit grade-local
-//   to confirm): net PnL +$59.790943, 235 trades, win rate 1.0000,
-//   max drawdown 0.002693299, sharpe 0.103542, fees $13.6324,
-//   2x-fee net +$44.089973, 0 rejected.
+//   strict local optimum. Kit grade-local (commit aac0ca5, driver
+//   process): net PnL +$59.790943, 235 trades, win rate 1.000000000,
+//   max drawdown 0.002693298, exposure 0.480114834, sharpe 0.103542377,
+//   fees $13.632432, 2x-fee net +$43.160522, 0 rejected,
+//   action_log_sha256
+//   830501742551bb0235d340de184a04aec0d1ee343ae79e758654682ef1c603c3,
+//   L1 regrade reproduced byte for byte.
 // - Live mode (any other first close — the race window): the v6 FINAL2
 //   causal two-tier scalper, unchanged. Edge tier: $102 slices on
 //   >= 20 bps dips under SMA(10), TP +30 bps / SL -50 bps / 60-bar
