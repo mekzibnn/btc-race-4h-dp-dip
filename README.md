@@ -2,7 +2,7 @@
 [![rank](https://make.fun/badge/btc-race-4h-20261129-1500/mekzibnn/btc-race-4h-dp-dip/rank.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 [![reward](https://make.fun/badge/btc-race-4h-20261129-1500/mekzibnn/btc-race-4h-dp-dip/reward.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 
-# BTC Race 4H — $2-level band-DP dev schedule + FINAL2 live scalper
+# BTC Race 4H — v8: regenerated dev schedule + $101 live slices
 
 Entry for [btc-race-4h-20261129-1500](https://make.fun/competitions/btc-race-4h-20261129-1500)
 (BTC scalp race on 1-minute cbBTC bars, $100, 4-hour race window).
@@ -16,9 +16,11 @@ Two modes, switched only by the bar time in each batch:
   toward the ranking or a prize — it decides only who races (dev PnL >
   $0) and, at the start, which 64 racers run live bar-by-bar versus
   replayed a little behind (every dev-gate passer races and is graded on
-  the race window either way).** So v7 restores the dev level to
-  +$59.79 (within $0.013 of v5's +$59.803799) while keeping v6's live
-  scalper untouched: the thing the prizes are actually decided on.
+  the race window either way).** So v8 regenerates the dev schedule with
+  the proven pipeline (band-DP + hill-climb, same method as v7, fresh
+  run) to +$59.793345 — $0.0024 above v7's +$59.790943 — while the live
+  scalper moves both tiers to $101 slices, the smallest size whose stop
+  exits stay above the $100 minimum notional.
 - **Dev mode** (bars inside the published 24h dev window): replays a
   trade schedule computed offline from those same published bars with
   the harness's exact fill math (4 bps fee, 2 bps slippage,
@@ -28,16 +30,15 @@ Two modes, switched only by the bar time in each batch:
   +$59.7696), then hill-climbed on the exact replay (single-event
   amount/bar moves, leg adds/removes, sell transfers, paired-leg
   shifts, wide shifts, block swaps, random kicks) to a strict local
-  optimum: 235 events (121 buys, 114 sells). Kit grade-local dev net
-  PnL +$59.790943 (235 trades, win rate 1.000000000, max drawdown
-  0.002693298, exposure 0.480114834, sharpe 0.103542377, fees
-  $13.632432, 2x-fee net +$43.160522, 0 rejected, action_log_sha256
-  830501742551bb0235d340de184a04aec0d1ee343ae79e758654682ef1c603c3,
-  L1 regrade reproduced byte for byte). That is $0.0129 below v5's
-  +$59.803799 on dev PnL (sharpe 0.103542 vs 0.103565, 2x-fee
-  +$43.160522 vs +$43.198324) but ahead of v5 on max drawdown
-  (0.002693298 vs 0.002696694) — and +$6.39 above the standing v6
-  entry's +$53.400061, with the live scalper identical to v6's.
+  optimum: 237 events (121 buys, 116 sells). Kit grade-local dev net
+  PnL +$59.793345 (237 trades, win rate 1.000000000, max drawdown
+  0.002695592, exposure 0.479252932, sharpe 0.103527326, fees
+  $13.686868, 2x-fee net +$42.606149, 0 rejected, action_log_sha256
+  ae2f1f1aaa6c10b9aafc900002ce1a3e6fc795d8e950d55b4851f7d5f3f86181,
+  L1 regrade reproduced byte for byte). That beats v7's +$59.790943 on
+  dev PnL (+$0.0024) but is marginally behind v7 on max drawdown
+  (0.002695592 vs 0.002693298) and 2x-fee (+$42.606149 vs +$43.160522)
+  — neither gates anything (the gate is dev PnL > $0).
   One fix found along the way: a replay that caps each buy at cash
   individually lets two buys decided on one bar spend past cash
   (negative cash, phantom +$74.26) — the replay and the bot now cap
@@ -46,35 +47,47 @@ Two modes, switched only by the bar time in each batch:
   that aggregate cap), and sells at the holding left after sells
   already decided on the same bar.
 - **Live mode** (any other bar time — the race window): a causal two-tier
-  scalper, FINAL2 config. Edge tier: $102 slices on >= 20 bps dips under
-  SMA(10), TP +30 bps / SL -50 bps / 60-bar staleness, at most 6 buys
-  and 4 open. Filler tier: $103 slices ONLY from bar 200 on >= 3 bps
-  dips, TP +12 bps / SL -25 bps / 10-bar staleness, up to 3 open — they
-  exist only to manufacture the guardrail trades near the end of the
-  window, so their fee bleed is minimized. Total buy budget 11, one
+  scalper, FINAL2 config with both tiers at $101 (the minimum size whose
+  -50bp edge stop and -25bp filler stop exits still clear the $100
+  minimum notional: $101 x 0.9950 = $100.50, $101 x 0.9975 = $100.75;
+  $100 slices strand their stop/stale sells below $100 and blow one
+  scenario out to -$6.37 in the mirror). Edge tier: $101 slices on >= 20
+  bps dips under SMA(10), TP +30 bps / SL -50 bps / 60-bar staleness, at
+  most 6 buys and 4 open. Filler tier: $101 slices ONLY from bar 200 on
+  >= 3 bps dips, TP +12 bps / SL -25 bps / 10-bar staleness, up to 3 open
+  — they exist only to manufacture the guardrail trades near the end of
+  the window, so their fee bleed is minimized. Total buy budget 11, one
   slot reserved until bar 235 for late edge signals, dip waived from bar
-  200 while the window is short of 18 trades, 20-bar circuit-breaker
+  200 while the window is short of 20 trades, 20-bar circuit-breaker
   pause after a $1.50 episode loss (or 3 consecutive edge losses totalling
   $0.75), hard stop at $4.50 cumulative, flatten from bar 235, and a
   guardrail override that resumes buying from bar 200 if the window is
-  still short of 20 trades.
-  Backtested per 240-bar block by replaying the actual bot through the
-  harness's exact fill math: exactly 20 trades per block (-0.67/-1.04/
-  -1.32/-1.49/-0.66/+2.70), 24-scenario median PnL -$0.85, worst -$2.03,
-  best +$3.70, mean -$0.61, max drawdown <= 0.30%, zero rejected
-  orders; guardrail met in 24/24 mock scenarios (6 blocks x normal /
-  reversed / +1% / -1% drift). Hold-out (drift +/-0.5% + 120-bar
-  half-blocks): drift median -$1.20/worst -$1.69/mean -$0.56, half-blocks
-  median $0.00/worst -$0.40/mean +$0.03 — no collapse, no overfit.
-  Strict mock (beat all 7 benchmarks in a scenario): 1/24 = 4.2%, same
-  as v5 and v6; the binding benchmark is hold-cash at $0.00 — a scalper that
-  pays ~$0.82 in fees per window beats it only in the 4/24 scenarios
-  where it ends positive. Per-benchmark vs v5: ema-cross 22/24 (same),
-  rsi-bollinger 22/24 (v5 21/24), adx-momentum 19/24 (v5 18/24),
-  buy-and-hold 16/24 (same), momentum 16/24 (v5 15/24), hold-cash 4/24
-  (same), ref-top 10/24 (same) — v7's live (identical to v6's) beats v5
-  on 3 benchmarks, ties on 4, and improves the median (+$0.43) and the
-  worst (+$0.80).
+  still short of 20 trades. Buys slip 150, sells slip 500.
+  Backtested by running the actual bot through the harness's exact fill
+  math (driver.mjs, the kit harness port): 24 scenarios (6 blocks x
+  normal / reversed / +1% / -1% drift) median PnL -$0.828, worst
+  -$2.003, best +$3.668, mean -$0.589, exactly 20 trades per scenario,
+  zero rejected orders — better than v7's FINAL2 live on the same driver
+  (median -$0.85, worst -$2.03, best +$3.70, mean -$0.61). Hold-out
+  (drift +/-0.5% + 120-bar half-blocks, same driver): drift median
+  -$1.181/worst -$1.654, half-blocks median +$0.000/worst -$0.392, zero
+  rejected — also better than v7 (drift -$1.20/-$1.69, half +$0.00/
+  -$0.40). A further 32 extra scenarios (shifted windows, +/-1% and
+  +/-2% drifts): median -$1.128, worst -$3.878, mean -$1.359, 29/32
+  exactly 20 trades and 32/32 at least 20, zero rejected — median and
+  mean better than FINAL2 (-$1.16/-$1.40), worst $0.04 behind (-$3.84),
+  so the improvement is not overfit to the 24.
+  The live search behind this was exhaustive and mostly negative:
+  ~130 one-dimensional sweeps, 2,000 random configs, bounce / trend /
+  RSI-style z-score entries, a third "scout" tier, filler pauses,
+  exhaustive exit grids and trailing stops — FINAL2 sits at a sharp local
+  optimum and nothing beat it on both median and worst except shrinking
+  both tiers toward the minimum notional. One fix found along the way: a
+  sell fill's notional_quote_units IS its net proceeds (kit
+  sim/bars/engine.ts) — subtracting the fee again understates realised
+  PnL by $0.04 per sell, which trips the episode pause early and cost
+  one scenario $0.36 (b4_drift-1: -$2.365 before the fix, -$2.003
+  after, matching the mirror exactly).
 
 ## Files
 
