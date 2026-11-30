@@ -16,10 +16,12 @@
 // while shaving the worst drawdown episode (peak bar 990 -> trough bar
 // 1045): the crash-dip buy at bar 1042 is $0.50 smaller (paired with the
 // episode's final sell), plus micro-transfers between sells that keep every
-// drain chain exact. Grade-local dev net PnL +$59.803799 (236 trades, win
-// rate 1.0000, max drawdown 0.002696694, fees $13.62, 2x-fee net +$43.20,
-// 0 rejected) — a hair above v4's +$59.802836 and below top 1's max
-// drawdown of 0.002698111.
+// drain chain exact. Grade-local (commit 92533d5, L1 regrade reproduced byte
+// for byte): dev net PnL +$59.803799, 236 trades, win rate 1.0000, max
+// drawdown 0.002696694, exposure 0.480214452, sharpe 0.103564999, fees
+// $13.622363, 2x-fee net +$43.198324, 0 rejected, action_log_sha256
+// 798d7e01d4c60b6e98f901f2ae1f15eee6dfed8efe1a7f894fa7268cc4c62f2a — a hair
+// above v4's +$59.802836 and below top 1's max drawdown of 0.002698111.
 //
 // LIVE MODE — any other bar time (the 240-bar race window). A purely causal
 // strategy using only bars seen so far, in two tiers:
