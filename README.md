@@ -33,11 +33,11 @@ Two modes, switched only by the bar time in each batch:
   optimum: 237 events (121 buys, 116 sells). Kit grade-local dev net
   PnL +$59.793345 (237 trades, win rate 1.000000000, max drawdown
   0.002695592, exposure 0.479252932, sharpe 0.103527326, fees
-  $13.686868, 2x-fee net +$42.606149, 0 rejected, action_log_sha256
+  $13.686868, 2x-fee net +$44.077280, 0 rejected, action_log_sha256
   ae2f1f1aaa6c10b9aafc900002ce1a3e6fc795d8e950d55b4851f7d5f3f86181,
   L1 regrade reproduced byte for byte). That beats v7's +$59.790943 on
-  dev PnL (+$0.0024) but is marginally behind v7 on max drawdown
-  (0.002695592 vs 0.002693298) and 2x-fee (+$42.606149 vs +$43.160522)
+  dev PnL (+$0.0024) and on 2x-fee (+$44.077280 vs +$43.160522), and is
+  marginally behind v7 only on max drawdown (0.002695592 vs 0.002693298)
   — neither gates anything (the gate is dev PnL > $0).
   One fix found along the way: a replay that caps each buy at cash
   individually lets two buys decided on one bar spend past cash

@@ -26,10 +26,11 @@
 // stays above the $100 minimum notional.
 //
 // Dev (kit grade-local, driver process): +$59.793345, 237 trades, maxDD 0.002695592,
-// sharpe 0.103527326, fees $13.686868, 2x-fee +$42.606149, 0 rejected,
+// sharpe 0.103527326, fees $13.686868, 2x-fee +$44.077280, 0 rejected,
 // action_log_sha256 ae2f1f1aaa6c10b9aafc900002ce1a3e6fc795d8e950d55b4851f7d5f3f86181,
-// L1 reproduced byte-for-byte. Dev PnL beats v7 (+$59.790943); maxDD and 2x-fee
-// are marginally behind v7 (0.002693298 / +$43.160522) — neither gates anything.
+// L1 reproduced byte-for-byte. Dev PnL beats v7 (+$59.790943) and 2x-fee beats
+// v7 (+$43.160522); maxDD is marginally behind v7 (0.002693298) — neither
+// gates anything.
 // Live (24-scenario real driver, run24.sh): median -$0.828, worst -$2.003,
 // best +$3.668, mean -$0.589, 20 trades in all 24, 0 rejected. Hold-out
 // (real driver): drift -$1.181/-$1.654, half-blocks +$0.000/-$0.392, 0
