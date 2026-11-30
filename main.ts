@@ -10,7 +10,12 @@
 //   slippage, constant-product impact vs the bar's open depth), beam width
 //   3000, then hill-climbed on the exact replay to a strict local optimum:
 //   202 events (115 buys, 87 sells). Grade-local dev net PnL +$53.400061
-//   (202 trades, win rate 1.0000, max drawdown 0.002539).
+//   (202 trades, win rate 1.0000, max drawdown 0.002539176, exposure
+//   0.499121761, sharpe 0.097900729, fees $12.555925, 2x-fee net
+//   +$40.759855, 0 rejected, action_log_sha256
+//   a3b89798133dea25bb28c429e0437c88b3fb732c97a1f3c332fd5cba89277b0f,
+//   result_sha256 1d3917f6e9e6e02bd9fb0e8b4118fc3298c4ea0089ddfc304c660e87726882b8,
+//   L1 regrade byte-for-byte).
 // - Live mode (any other bar time, i.e. the race window): a causal dip
 //   scalper. Edge tier: $102 on a dip of >=20bp vs SMA(10), TP +30bp,
 //   SL -50bp, stale 60 bars, at most 6 buys and 4 open. Filler tier from
