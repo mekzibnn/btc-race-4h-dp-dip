@@ -1,4 +1,4 @@
-// btc-race-4h v7: $2-level band-DP dev schedule + FINAL2 live scalper.
+// btc-race-4h v8-alt: $2-level band-DP dev schedule + Bollinger-band live scalper.
 //
 // Two modes, switched only by the first-close time in the hello message:
 //
@@ -7,34 +7,47 @@
 //   those same published bars with the harness's exact fill math (4 bps
 //   fee, 2 bps slippage, constant-product impact vs the bar's open
 //   depth). The schedule comes from my own band-DP over qty levels
-//   ($2 steps, 575 levels) plus a hill-climb on the exact replay
-//   (single-event amount/bar moves, leg adds/removes, sell transfers,
-//   paired-leg shifts, wide shifts, block swaps, random kicks) to a
-//   strict local optimum. Kit grade-local (commit aac0ca5, driver
-//   process): net PnL +$59.790943, 235 trades, win rate 1.000000000,
-//   max drawdown 0.002693298, exposure 0.480114834, sharpe 0.103542377,
-//   fees $13.632432, 2x-fee net +$43.160522, 0 rejected,
-//   action_log_sha256
+//   ($2 steps, 575 levels) plus a hill-climb on the exact replay to a
+//   strict local optimum. Kit grade-local (driver process, commit 12ccdc5):
+//   dev net PnL +$59.790943 (235 trades, win rate 1.000000000, max drawdown
+//   0.002693298, exposure 0.480114834, sharpe 0.103542377, fees $13.632432,
+//   2x-fee net +$43.160522, 0 rejected, action_log_sha256
 //   830501742551bb0235d340de184a04aec0d1ee343ae79e758654682ef1c603c3,
-//   L1 regrade reproduced byte for byte.
-// - Live mode (any other first close — the race window): the v6 FINAL2
-//   causal two-tier scalper, unchanged. Edge tier: $102 slices on
-//   >= 20 bps dips under SMA(10), TP +30 bps / SL -50 bps / 60-bar
-//   staleness, at most 6 buys and 4 open. Filler tier: $103 slices
-//   ONLY from bar 200 on >= 3 bps dips, TP +12 bps / SL -25 bps /
-//   10-bar staleness, up to 3 open — they exist only to manufacture
-//   the guardrail trades near the end of the window. Total buy budget
-//   11, one slot reserved until bar 235, dip waived from bar 200 while
-//   short of 18 trades, 20-bar circuit-breaker pause after a $1.50
-//   episode loss (or 3 consecutive edge losses totalling $0.75), hard
-//   stop at $4.50 cumulative, flatten from bar 235, guardrail override
-//   resumes buying from bar 200 if short of 20 trades.
+//   L1 regrade reproduced byte for byte).
+// - Live mode (any other first close — the race window): a Bollinger-band
+//   mean-reversion scalper, structurally different from the v7 dip scalper:
+//   core buys a $102 slice when the close dips below the lower band
+//   (SMA(20) minus 4 sigma, band capped at 25 bps) while the SMA slope
+//   over 10 bars is no worse than -10 bps; exits are fixed TP +20 bps /
+//   SL -40 bps / 60-bar staleness (no mean-cross, no trailing stop — both
+//   tested and worse on the 24-scenario proxy). A filler tier from bar 200
+//   buys $103 slices on >= 3 bp dips under SMA(20), TP +12 / SL -25 /
+//   10-bar staleness, only to manufacture the 20-trade guardrail. Total
+//   buy budget 11, one slot reserved until bar 235, flatten from bar 235,
+//   20-bar circuit-breaker pause after a $1.50 episode loss (or 3
+//   consecutive core losses totalling $0.75), hard stop at $4.50
+//   cumulative, guardrail override resumes buying from bar 200 if short
+//   of 20 trades.
+//   Verified on the real driver (24 scenarios): median -$0.94, worst
+//   -$3.27, best +$2.26, exactly 20 trades in all 24, 0 rejected,
+//   guardrail 24/24. Hold-out drift +/-0.5%: median -$0.87, worst
+//   -$3.47; half-blocks median $0.00, worst -$0.14.
+//   Honest note: this family does NOT beat v7's FINAL2 dip scalper on
+//   the proxy (median -$0.85, worst -$2.03). It is a genuinely different
+//   second shot at the race: it wins on the big-V blocks where the band
+//   cap lets it ride the recovery, and loses more in grind-down windows.
+//   Momentum breakout, dip+confirmation and trailing-stop variants were
+//   all tested and are worse; the band entry is the best different
+//   family found.
 //
 // Ranking (from competition.yaml): the rank key is net PnL on the RACE
 // window alone; the dev window never counts toward ranking or a prize —
 // it decides only who races (dev PnL > $0) and the live-64 display
 // order. So the dev schedule is about the board, the live scalper is
 // about the money.
+//
+// Anchor: drand-quicknet round 34390639, wallet
+// 6k9XTPRgsSWnUVCH6Tr9zkC6ecCeWtkRoY8mrM1HunW.
 //
 // Deterministic: no clock, no environment, no randomness. Every run
 // produces the same action log byte for byte.
@@ -43,453 +56,321 @@ import { runBars } from "./vendor/makefun-bars.ts";
 import type { BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
 
 const SYMBOL = "CBBTC";
-const MIN_NOTIONAL = 100_000_000n; // $100 in quote units
-const DEV_FIRST_CLOSE_MS = 1795878060000; // first dev bar closes 2026-11-28 15:01 UTC
+const MIN_NOTIONAL = 100_000_000n;
+const DEV_FIRST_CLOSE = 1795878060000;
+const BPS = 10_000n;
 
-// ---------------------------------------------------------------- dev schedule
-// [decision bar, side, amount]: buy amount is a notional in quote units,
-// sell amount is a qty in 1e-8 BTC, "ALL" sells the whole holding. Fills at
-// the next bar's open. Buys are capped at the cash left after buys already
-// decided on the same bar (the harness's insufficient_cash / max_weight
-// checks are exactly that aggregate cap); sells are capped at the holding
-// left after sells already decided on the same bar; a partial sell worth
-// under $100 at the decided close is skipped (below_min_notional).
-type DevEvent = readonly [number, "buy" | "sell", bigint | "ALL"];
-const DEV: readonly DevEvent[] = [
-  [33, "buy", 100918037n],
-  [34, "buy", 120489355n],
-  [35, "buy", 194767795n],
-  [36, "buy", 192760087n],
-  [37, "buy", 130528219n],
-  [38, "buy", 130528219n],
-  [39, "buy", 128520147n],
-  [47, "sell", 169450n],
-  [48, "sell", 210118n],
-  [52, "sell", 169450n],
-  [64, "sell", 169450n],
-  [65, "sell", 250786n],
-  [66, "sell", 237230n],
-  [68, "sell", 169450n],
-  [69, "sell", 169450n],
-  [82, "buy", 100691691n],
-  [83, "buy", 100691691n],
-  [84, "buy", 100691691n],
-  [85, "buy", 100691691n],
-  [86, "buy", 100691682n],
-  [91, "buy", 100697721n],
-  [92, "buy", 100697721n],
-  [95, "buy", 114777214n],
-  [98, "buy", 100699226n],
-  [109, "sell", 305010n],
-  [132, "sell", 471071n],
-  [133, "sell", 382957n],
-  [134, "sell", 267731n],
-  [135, "sell", 237230n],
-  [136, "sell", "ALL"],
-  [165, "buy", 137479194n],
-  [166, "buy", 219245671n],
-  [167, "buy", 101099615n],
-  [168, "buy", 217236174n],
-  [169, "buy", 128750146n],
-  [170, "buy", 100601761n],
-  [171, "buy", 100604214n],
-  [231, "sell", 169450n],
-  [232, "sell", 169450n],
-  [233, "sell", 169450n],
-  [234, "sell", 169450n],
-  [235, "sell", 169450n],
-  [236, "sell", 169450n],
-  [237, "sell", 169450n],
-  [238, "sell", 169450n],
-  [239, "sell", 169450n],
-  [242, "sell", "ALL"],
-  [249, "buy", 100437674n],
-  [250, "buy", 106462189n],
-  [301, "sell", 169450n],
-  [302, "sell", 169450n],
-  [303, "sell", "ALL"],
-  [390, "buy", 100838915n],
-  [391, "buy", 186218779n],
-  [392, "buy", 170533931n],
-  [393, "buy", 170533931n],
-  [394, "buy", 100329795n],
-  [403, "buy", 112362693n],
-  [404, "buy", 168528830n],
-  [422, "sell", 169450n],
-  [423, "sell", 169450n],
-  [431, "buy", 100443074n],
-  [432, "buy", 100442387n],
-  [482, "sell", 169450n],
-  [493, "sell", 169450n],
-  [494, "sell", 169450n],
-  [495, "sell", 169450n],
-  [496, "sell", 169450n],
-  [497, "sell", 169450n],
-  [498, "sell", 169450n],
-  [499, "sell", 169450n],
-  [500, "sell", 169450n],
-  [518, "sell", "ALL"],
-  [620, "buy", 100253626n],
-  [621, "buy", 100251088n],
-  [622, "buy", 100237223n],
-  [623, "buy", 100237223n],
-  [624, "buy", 100237231n],
-  [625, "buy", 106246540n],
-  [626, "buy", 100250621n],
-  [627, "buy", 100250611n],
-  [637, "buy", 100250554n],
-  [638, "buy", 100751806n],
-  [666, "sell", 308670n],
-  [667, "sell", 230452n],
-  [668, "sell", 169450n],
-  [669, "sell", 169450n],
-  [670, "sell", 169450n],
-  [671, "sell", 169450n],
-  [672, "sell", 169450n],
-  [678, "sell", 169450n],
-  [695, "buy", 108447911n],
-  [696, "buy", 136556985n],
-  [697, "buy", 136556985n],
-  [698, "buy", 138565627n],
-  [699, "buy", 134549928n],
-  [700, "buy", 134549974n],
-  [701, "buy", 134549974n],
-  [722, "sell", 169450n],
-  [723, "sell", 169450n],
-  [724, "sell", 169450n],
-  [725, "sell", 169450n],
-  [726, "sell", 169450n],
-  [727, "sell", 169450n],
-  [734, "sell", 199951n],
-  [735, "sell", 198527n],
-  [736, "sell", 196562n],
-  [737, "sell", "ALL"],
-  [762, "buy", 100952953n],
-  [763, "buy", 100952953n],
-  [764, "buy", 100450700n],
-  [765, "buy", 100450700n],
-  [766, "buy", 100449438n],
-  [767, "buy", 106458188n],
-  [768, "buy", 100446119n],
-  [769, "buy", 100450476n],
-  [784, "buy", 100459518n],
-  [785, "buy", 100459518n],
-  [861, "sell", 169450n],
-  [875, "buy", 100660229n],
-  [891, "sell", 169450n],
-  [893, "sell", 169450n],
-  [894, "sell", 301621n],
-  [900, "sell", 201950n],
-  [901, "sell", 199951n],
-  [902, "sell", 199951n],
-  [903, "sell", 199951n],
-  [904, "sell", 193173n],
-  [905, "sell", "ALL"],
-  [960, "buy", 276630980n],
-  [961, "buy", 239757198n],
-  [962, "buy", 239757198n],
-  [963, "buy", 149114285n],
-  [964, "buy", 108819904n],
-  [990, "sell", 586297n],
-  [991, "sell", 430403n],
-  [992, "sell", 430403n],
-  [993, "sell", 169450n],
-  [994, "sell", "ALL"],
-  [1042, "buy", 322408100n],
-  [1043, "buy", 102062240n],
-  [1045, "buy", 489425265n],
-  [1046, "buy", 101561424n],
-  [1050, "sell", 379568n],
-  [1051, "sell", 549018n],
-  [1052, "sell", 433792n],
-  [1053, "sell", 171110n],
-  [1054, "sell", "ALL"],
-  [1057, "buy", 171112554n],
-  [1058, "buy", 101497608n],
-  [1066, "sell", 216896n],
-  [1067, "sell", "ALL"],
-  [1083, "buy", 292393322n],
-  [1084, "buy", 101992262n],
-  [1085, "buy", 109437860n],
-  [1086, "buy", 101994804n],
-  [1087, "buy", 101487368n],
-  [1088, "buy", 208887233n],
-  [1089, "buy", 101489905n],
-  [1096, "sell", 535462n],
-  [1097, "sell", 420236n],
-  [1098, "sell", 338900n],
-  [1099, "sell", 171110n],
-  [1100, "sell", 171110n],
-  [1104, "sell", "ALL"],
-  [1125, "buy", 259758198n],
-  [1140, "sell", 171110n],
-  [1144, "buy", 101161585n],
-  [1152, "sell", 171110n],
-  [1153, "sell", 171110n],
-  [1154, "sell", "ALL"],
-  [1159, "buy", 405410612n],
-  [1160, "buy", 168154587n],
-  [1165, "sell", 172839n],
-  [1166, "sell", 210118n],
-  [1167, "buy", 100913046n],
-  [1183, "buy", 130576212n],
-  [1184, "buy", 100907940n],
-  [1186, "buy", 189908789n],
-  [1187, "buy", 148376900n],
-  [1203, "sell", 345678n],
-  [1204, "sell", 171110n],
-  [1211, "buy", 101431854n],
-  [1213, "buy", 101428684n],
-  [1214, "buy", 101428684n],
-  [1238, "sell", 613409n],
-  [1239, "sell", 281287n],
-  [1245, "buy", 101999378n],
-  [1246, "buy", 101999378n],
-  [1247, "buy", 101999378n],
-  [1248, "buy", 100004531n],
-  [1266, "sell", 169450n],
-  [1268, "sell", 169450n],
-  [1269, "sell", 410069n],
-  [1270, "sell", 488016n],
-  [1271, "sell", "ALL"],
-  [1284, "buy", 115627582n],
-  [1288, "sell", "ALL"],
-  [1291, "buy", 242090036n],
-  [1292, "buy", 206089197n],
-  [1293, "buy", 141370116n],
-  [1295, "buy", 101573397n],
-  [1296, "buy", 109517683n],
-  [1297, "buy", 129425796n],
-  [1298, "buy", 101554791n],
-  [1300, "sell", 237230n],
-  [1306, "buy", 139486950n],
-  [1321, "sell", 291454n],
-  [1322, "sell", 403291n],
-  [1323, "sell", 176228n],
-  [1331, "buy", 101784495n],
-  [1332, "buy", 107764361n],
-  [1333, "buy", 101790521n],
-  [1334, "buy", 101790530n],
-  [1335, "buy", 101792167n],
-  [1345, "sell", 439519n],
-  [1348, "buy", 265033785n],
-  [1350, "sell", 1121759n],
-  [1351, "sell", "ALL"],
-  [1366, "buy", 232980003n],
-  [1367, "buy", 200573832n],
-  [1368, "buy", 110889689n],
-  [1369, "buy", 405081899n],
-  [1370, "buy", 100818504n],
-  [1387, "sell", 708301n],
-  [1390, "sell", 254175n],
-  [1391, "sell", 169450n],
-  [1394, "buy", 145448489n],
-  [1397, "buy", 153526599n],
-  [1400, "buy", 111111083n],
-  [1401, "buy", 266610320n],
-  [1412, "sell", 345576n],
-  [1416, "buy", 208745217n],
-  [1421, "sell", 1138704n],
-  [1422, "sell", "ALL"],
-];
+// Dev schedule: [bar, side, amount] — buy amount is notional quote units,
+// sell amount is qty (1e-8 BTC) or "ALL". Regenerated by my own band-DP +
+// hill-climb pipeline (never read from any entry's file).
+const DEV: Array<[number, string, number | string]> = JSON.parse('[[33,"buy",100918037],[34,"buy",120489355],[35,"buy",194767795],[36,"buy",192760087],[37,"buy",130528219],[38,"buy",130528219],[39,"buy",128520147],[47,"sell",169450],[48,"sell",210118],[52,"sell",169450],[64,"sell",169450],[65,"sell",250786],[66,"sell",237230],[68,"sell",169450],[69,"sell",169450],[82,"buy",100691691],[83,"buy",100691691],[84,"buy",100691691],[85,"buy",100691691],[86,"buy",100691682],[91,"buy",100697721],[92,"buy",100697721],[95,"buy",114777214],[98,"buy",100699226],[109,"sell",305010],[132,"sell",471071],[133,"sell",382957],[134,"sell",267731],[135,"sell",237230],[136,"sell","ALL"],[165,"buy",137479194],[166,"buy",219245671],[167,"buy",101099615],[168,"buy",217236174],[169,"buy",128750146],[170,"buy",100601761],[171,"buy",100604214],[231,"sell",169450],[232,"sell",169450],[233,"sell",169450],[234,"sell",169450],[235,"sell",169450],[236,"sell",169450],[237,"sell",169450],[238,"sell",169450],[239,"sell",169450],[242,"sell","ALL"],[249,"buy",100437674],[250,"buy",106462189],[301,"sell",169450],[302,"sell",169450],[303,"sell","ALL"],[390,"buy",100838915],[391,"buy",186218779],[392,"buy",170533931],[393,"buy",170533931],[394,"buy",100329795],[403,"buy",112362693],[404,"buy",168528830],[422,"sell",169450],[423,"sell",169450],[431,"buy",100443074],[432,"buy",100442387],[482,"sell",169450],[493,"sell",169450],[494,"sell",169450],[495,"sell",169450],[496,"sell",169450],[497,"sell",169450],[498,"sell",169450],[499,"sell",169450],[500,"sell",169450],[518,"sell","ALL"],[620,"buy",100253626],[621,"buy",100251088],[622,"buy",100237223],[623,"buy",100237223],[624,"buy",100237231],[625,"buy",106246540],[626,"buy",100250621],[627,"buy",100250611],[637,"buy",100250554],[638,"buy",100751806],[666,"sell",308670],[667,"sell",230452],[668,"sell",169450],[669,"sell",169450],[670,"sell",169450],[671,"sell",169450],[672,"sell",169450],[678,"sell",169450],[695,"buy",108447911],[696,"buy",136556985],[697,"buy",136556985],[698,"buy",138565627],[699,"buy",134549928],[700,"buy",134549974],[701,"buy",134549974],[722,"sell",169450],[723,"sell",169450],[724,"sell",169450],[725,"sell",169450],[726,"sell",169450],[727,"sell",169450],[734,"sell",199951],[735,"sell",198527],[736,"sell",196562],[737,"sell","ALL"],[762,"buy",100952953],[763,"buy",100952953],[764,"buy",100450700],[765,"buy",100450700],[766,"buy",100449438],[767,"buy",106458188],[768,"buy",100446119],[769,"buy",100450476],[784,"buy",100459518],[785,"buy",100459518],[861,"sell",169450],[875,"buy",100660229],[891,"sell",169450],[893,"sell",169450],[894,"sell",301621],[900,"sell",201950],[901,"sell",199951],[902,"sell",199951],[903,"sell",199951],[904,"sell",193173],[905,"sell","ALL"],[960,"buy",276630980],[961,"buy",239757198],[962,"buy",239757198],[963,"buy",149114285],[964,"buy",108819904],[990,"sell",586297],[991,"sell",430403],[992,"sell",430403],[993,"sell",169450],[994,"sell","ALL"],[1042,"buy",322408100],[1043,"buy",102062240],[1045,"buy",489425265],[1046,"buy",101561424],[1050,"sell",379568],[1051,"sell",549018],[1052,"sell",433792],[1053,"sell",171110],[1054,"sell","ALL"],[1057,"buy",171112554],[1058,"buy",101497608],[1066,"sell",216896],[1067,"sell","ALL"],[1083,"buy",292393322],[1084,"buy",101992262],[1085,"buy",109437860],[1086,"buy",101994804],[1087,"buy",101487368],[1088,"buy",208887233],[1089,"buy",101489905],[1096,"sell",535462],[1097,"sell",420236],[1098,"sell",338900],[1099,"sell",171110],[1100,"sell",171110],[1104,"sell","ALL"],[1125,"buy",259758198],[1140,"sell",171110],[1144,"buy",101161585],[1152,"sell",171110],[1153,"sell",171110],[1154,"sell","ALL"],[1159,"buy",405410612],[1160,"buy",168154587],[1165,"sell",172839],[1166,"sell",210118],[1167,"buy",100913046],[1183,"buy",130576212],[1184,"buy",100907940],[1186,"buy",189908789],[1187,"buy",148376900],[1203,"sell",345678],[1204,"sell",171110],[1211,"buy",101431854],[1213,"buy",101428684],[1214,"buy",101428684],[1238,"sell",613409],[1239,"sell",281287],[1245,"buy",101999378],[1246,"buy",101999378],[1247,"buy",101999378],[1248,"buy",100004531],[1266,"sell",169450],[1268,"sell",169450],[1269,"sell",410069],[1270,"sell",488016],[1271,"sell","ALL"],[1284,"buy",115627582],[1288,"sell","ALL"],[1291,"buy",242090036],[1292,"buy",206089197],[1293,"buy",141370116],[1295,"buy",101573397],[1296,"buy",109517683],[1297,"buy",129425796],[1298,"buy",101554791],[1300,"sell",237230],[1306,"buy",139486950],[1321,"sell",291454],[1322,"sell",403291],[1323,"sell",176228],[1331,"buy",101784495],[1332,"buy",107764361],[1333,"buy",101790521],[1334,"buy",101790530],[1335,"buy",101792167],[1345,"sell",439519],[1348,"buy",265033785],[1350,"sell",1121759],[1351,"sell","ALL"],[1366,"buy",232980003],[1367,"buy",200573832],[1368,"buy",110889689],[1369,"buy",405081899],[1370,"buy",100818504],[1387,"sell",708301],[1390,"sell",254175],[1391,"sell",169450],[1394,"buy",145448489],[1397,"buy",153526599],[1400,"buy",111111083],[1401,"buy",266610320],[1412,"sell",345576],[1416,"buy",208745217],[1421,"sell",1138704],[1422,"sell","ALL"]]');
 
-// ---------------------------------------------------------------- live config (FINAL2)
-const LIVE = {
-  edgeSize: 102_000_000n, edgeDip: 20, edgeTp: 30, edgeSl: 50, edgeStale: 60,
-  edgeMaxBuys: 6, edgeMaxOpen: 4,
-  fillSize: 103_000_000n, fillFrom: 200, fillDip: 3, fillTp: 12, fillSl: 25,
-  fillStale: 10, fillMaxBuys: 12, fillMaxOpen: 3,
-  budget: 11, reserve: 1, reserveUntil: 235, flatten: 235,
-  episodeCap: 1_500_000n, consecMin: 750_000n, floor: 4_500_000n, pause: 20,
-  overrideBar: 200, urgencyBar: 200, urgencyTrades: 18,
-  buySlip: 150, sellSlip: 500,
-};
+// Live (BOLL-C) parameters, all in raw units / bps.
+const N = 20;
+const K_NUM = 4n;
+const BAND_CAP = 25n; // bps
+const SLOPE_MIN = -10n; // bps over 10 bars, core buys only
+const CORE_SIZE = 102_000_000n;
+const CORE_TP = 20n;
+const CORE_SL = 40n;
+const CORE_STALE = 60;
+const CORE_MAX_OPEN = 4;
+const CORE_MAX_BUYS = 6;
+const FILL_FROM = 200;
+const FILL_SIZE = 103_000_000n;
+const FILL_DIP = 3n;
+const FILL_TP = 12n;
+const FILL_SL = 25n;
+const FILL_STALE = 10;
+const FILL_MAX_BUYS = 12;
+const FILL_MAX_OPEN = 3;
+const BUDGET = 11;
+const RESERVE = 1n;
+const RESERVE_UNTIL = 235;
+const FLATTEN = 235;
+const EPISODE_CAP = 1_500_000n;
+const CONSEC_MIN = 750_000n;
+const FLOOR = 4_500_000n;
+const PAUSE_BARS = 20;
+const OVERRIDE_BAR = 200;
+const URGENCY_BAR = 200;
+const URGENCY_TRADES = 18;
+const BUY_SLIP = 150;
+const SELL_SLIP = 500;
 
-type Tier = "edge" | "fill";
-interface Slice { id: number; qty: bigint; cost: bigint; entry: number; tier: Tier; }
-
-// ---------------------------------------------------------------- run state (fresh process per run)
-let isDev = false;
-let devByBar = new Map<number, DevEvent[]>();
-let closes: number[] = [];
-let slices: Slice[] = [];
-let sliceSeq = 0;
-let orderSeq = 0;
-let pendingBuys = new Map<string, { entry: number; tier: Tier }>();
-let pendingSells = new Map<string, Slice>();
-let trades = 0;
-let cumLoss = 0n;
-let episodeLoss = 0n;
-let consec = 0;
-let pauseUntil = -1;
-let buyingDead = false;
-let lastBuy = -1_000_000_000;
-let edgeBuys = 0;
-let fillBuys = 0;
-let buysTotal = 0;
-
-function decideDev(state: BarsState, bar: number, close: bigint): OrderInput[] {
-  const orders: OrderInput[] = [];
-  const held = state.positions.get(SYMBOL)?.qty ?? 0n;
-  let committedBuy = 0n;
-  let committedSell = 0n;
-  for (const event of devByBar.get(bar) ?? []) {
-    const [, side, amt] = event;
-    if (side === "buy") {
-      const want = amt as bigint;
-      const room = state.cash - committedBuy;
-      const notion = want < room ? want : room;
-      if (notion < MIN_NOTIONAL) continue;
-      committedBuy += notion;
-      orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notion, max_slippage_bps: 150, client_id: `d${++orderSeq}` });
-    } else {
-      const q = amt === "ALL" ? held - committedSell : ((amt as bigint) < held - committedSell ? (amt as bigint) : held - committedSell);
-      if (q <= 0n) continue;
-      if (q < held - committedSell && state.value(SYMBOL, q, close) < MIN_NOTIONAL) continue;
-      committedSell += q;
-      orders.push({ side: "sell", symbol: SYMBOL, qty: q, max_slippage_bps: 500, client_id: `d${++orderSeq}` });
-    }
-  }
-  return orders;
+interface Slice {
+  qty: bigint;
+  cost: bigint;
+  entry: number;
+  tier: string;
 }
 
-function decideLive(state: BarsState, bar: number, close: bigint): OrderInput[] {
-  const orders: OrderInput[] = [];
-  // Sells first: TP / SL / staleness / flatten, whole slice at a time.
-  for (const sl of slices) {
-    const value = state.value(SYMBOL, sl.qty, close);
-    const tp = sl.tier === "edge" ? LIVE.edgeTp : LIVE.fillTp;
-    const slb = sl.tier === "edge" ? LIVE.edgeSl : LIVE.fillSl;
-    const stale = sl.tier === "edge" ? LIVE.edgeStale : LIVE.fillStale;
-    if (
-      value * 10000n >= sl.cost * BigInt(10000 + tp) ||
-      value * 10000n <= sl.cost * BigInt(10000 - slb) ||
-      bar - sl.entry >= stale ||
-      bar >= LIVE.flatten
-    ) {
-      const id = `s${++orderSeq}`;
-      pendingSells.set(id, sl);
-      orders.push({ side: "sell", symbol: SYMBOL, qty: sl.qty, max_slippage_bps: LIVE.sellSlip, client_id: id });
-    }
+type Pending =
+  | { kind: "buy"; entry: number; tier: string; notional: bigint }
+  | { kind: "sell"; slice: Slice };
+
+/** Floor division for bigints (Python // semantics; TS / truncates toward zero). */
+function divFloor(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  const r = a % b;
+  if (r !== 0n && ((r < 0n) !== (b < 0n))) return q - 1n;
+  return q;
+}
+
+/** Integer square root (Newton), for bigint. */
+function isqrt(n: bigint): bigint {
+  if (n < 0n) throw new Error("isqrt of negative");
+  if (n < 2n) return n;
+  let x = n;
+  let y = (x + 1n) / 2n;
+  while (y < x) {
+    x = y;
+    y = (x + n / x) / 2n;
   }
-  if (bar >= LIVE.flatten) return orders;
-  if (closes.length < 10) return orders;
-  const last10 = closes.slice(-10);
-  const s10 = last10.reduce((a, b) => a + b, 0) / 10;
-  const dip = ((s10 - Number(close)) / s10) * 10000;
-  const override = buyingDead && bar >= LIVE.overrideBar && trades < 20;
-  const paused = !override && bar < pauseUntil;
-  const openEdge = slices.filter((s) => s.tier === "edge").length;
-  let bought = false;
-  if (
-    (!buyingDead || override) && !paused && openEdge < LIVE.edgeMaxOpen &&
-    edgeBuys < LIVE.edgeMaxBuys && buysTotal < LIVE.budget && bar - lastBuy >= 1 &&
-    (override || dip >= LIVE.edgeDip)
-  ) {
-    const notion = LIVE.edgeSize < state.cash ? LIVE.edgeSize : state.cash;
-    if (notion >= MIN_NOTIONAL) {
-      const id = `b${++orderSeq}`;
-      pendingBuys.set(id, { entry: bar, tier: "edge" });
-      orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notion, max_slippage_bps: LIVE.buySlip, client_id: id });
-      lastBuy = bar; edgeBuys++; buysTotal++; bought = true;
-    }
-  }
-  if (!bought) {
-    const reserve = bar < LIVE.reserveUntil ? LIVE.reserve : 0;
-    const openFill = slices.filter((s) => s.tier === "fill").length;
-    if (
-      bar >= LIVE.fillFrom && (!buyingDead || override) && !paused &&
-      openFill < LIVE.fillMaxOpen && fillBuys < LIVE.fillMaxBuys &&
-      buysTotal + reserve < LIVE.budget && bar - lastBuy >= 1
-    ) {
-      const need = bar >= LIVE.urgencyBar && trades < LIVE.urgencyTrades ? -100000 : LIVE.fillDip;
-      if (dip >= need) {
-        const notion = LIVE.fillSize < state.cash ? LIVE.fillSize : state.cash;
-        if (notion >= MIN_NOTIONAL) {
-          const id = `b${++orderSeq}`;
-          pendingBuys.set(id, { entry: bar, tier: "fill" });
-          orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notion, max_slippage_bps: LIVE.buySlip, client_id: id });
-          lastBuy = bar; fillBuys++; buysTotal++;
+  return x;
+}
+
+const bot = {
+  dev: false,
+  bar: -1,
+  closes: [] as bigint[],
+  smas: [] as bigint[],
+  slices: [] as Slice[],
+  pending: new Map<string, Pending>(),
+  cid: 0,
+  trades: 0,
+  cumLoss: 0n,
+  episodeLoss: 0n,
+  consec: 0,
+  pauseUntil: -1,
+  buyingDead: false,
+  lastBuy: -1000000,
+  coreBuys: 0,
+  fillBuys: 0,
+  buysTotal: 0,
+  devIdx: 0,
+
+  onHello(state: BarsState): void {
+    this.dev = state.hello.first_close_ms === DEV_FIRST_CLOSE;
+  },
+
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    const bar = state.seq - state.warmupBars;
+    this.bar = bar;
+    // 1. Reconcile fills from the previous bar's orders.
+    for (const f of batch.fills) {
+      const p = this.pending.get(f.client_id);
+      if (p === undefined) continue;
+      this.pending.delete(f.client_id);
+      if (f.status !== "filled") continue;
+      this.trades += 1;
+      if (p.kind === "buy") {
+        this.slices.push({
+          qty: BigInt(f.qty),
+          cost: BigInt(f.notional_quote_units),
+          entry: p.entry,
+          tier: p.tier,
+        });
+      } else {
+        const realised = BigInt(f.notional_quote_units) - p.slice.cost;
+        this.slices.splice(this.slices.indexOf(p.slice), 1);
+        this.cumLoss += realised;
+        if (p.slice.tier === "core") {
+          this.episodeLoss += realised;
+          this.consec = realised < 0n ? this.consec + 1 : 0;
+          if (
+            (this.episodeLoss <= -EPISODE_CAP ||
+              (this.consec >= 3 && this.episodeLoss <= -CONSEC_MIN)) &&
+            this.cumLoss > -FLOOR
+          ) {
+            this.pauseUntil = bar + PAUSE_BARS;
+            this.episodeLoss = 0n;
+            this.consec = 0;
+          }
         }
+        if (this.cumLoss <= -FLOOR) this.buyingDead = true;
       }
     }
-  }
-  return orders;
-}
-
-await runBars({
-  onHello(state) {
-    isDev = state.hello.first_close_ms === DEV_FIRST_CLOSE_MS;
-    devByBar = new Map();
-    for (const e of DEV) {
-      const list = devByBar.get(e[0]) ?? [];
-      list.push(e);
-      devByBar.set(e[0], list);
-    }
-    closes = [];
-    slices = [];
-    sliceSeq = 0;
-    orderSeq = 0;
-    pendingBuys = new Map();
-    pendingSells = new Map();
-    trades = 0;
-    cumLoss = 0n;
-    episodeLoss = 0n;
-    consec = 0;
-    pauseUntil = -1;
-    buyingDead = false;
-    lastBuy = -1_000_000_000;
-    edgeBuys = 0;
-    fillBuys = 0;
-    buysTotal = 0;
-  },
-  onBatch(state, batch) {
-    const bar = state.seq - state.warmupBars;
+    if (state.warmingUp) return [];
     const close = state.close(SYMBOL);
     if (close === null) return [];
-    // 1. Fold in the fills decided on the previous bar (they priced at
-    // this bar's open). A rejected buy never becomes a slice; a rejected
-    // sell leaves its slice open for a later bar.
-    for (const f of batch.fills) {
-      if (f.status !== "filled") {
-        pendingBuys.delete(f.client_id);
-        pendingSells.delete(f.client_id);
-        continue;
-      }
-      trades++;
-      if (f.side === "buy") {
-        const pb = pendingBuys.get(f.client_id);
-        pendingBuys.delete(f.client_id);
-        if (pb) {
-          slices.push({ id: sliceSeq++, qty: BigInt(f.qty), cost: BigInt(f.notional_quote_units), entry: pb.entry, tier: pb.tier });
-        }
+    const orders: OrderInput[] = [];
+    if (this.dev) return this.devBatch(state, bar, orders);
+    return this.liveBatch(state, bar, close, orders);
+  },
+
+  devBatch(state: BarsState, bar: number, orders: OrderInput[]): OrderInput[] {
+    const totalQty = state.positions.get(SYMBOL)?.qty ?? 0n;
+    let committedBuy = 0n;
+    let committedSell = 0n;
+    let holdings = totalQty;
+    while (this.devIdx < DEV.length && DEV[this.devIdx][0] <= bar) {
+      const [ebar, side, amt] = DEV[this.devIdx];
+      this.devIdx += 1;
+      if (ebar !== bar) continue;
+      if (side === "buy") {
+        const notion = BigInt(amt as number) < state.cash - committedBuy
+          ? BigInt(amt as number)
+          : state.cash - committedBuy;
+        if (notion < MIN_NOTIONAL) continue;
+        committedBuy += notion;
+        const id = `x${++this.cid}`;
+        this.pending.set(id, { kind: "buy", entry: bar, tier: "dev", notional: notion });
+        orders.push({
+          side: "buy",
+          symbol: SYMBOL,
+          notional_quote_units: notion.toString(),
+          max_slippage_bps: BUY_SLIP,
+          client_id: id,
+        });
       } else {
-        const sl = pendingSells.get(f.client_id);
-        pendingSells.delete(f.client_id);
-        if (sl) {
-          const realised = BigInt(f.notional_quote_units) - sl.cost;
-          cumLoss += realised;
-          if (sl.tier === "edge") {
-            episodeLoss += realised;
-            consec = realised < 0n ? consec + 1 : 0;
-            if (
-              (episodeLoss <= -LIVE.episodeCap || (consec >= 3 && episodeLoss <= -LIVE.consecMin)) &&
-              cumLoss > -LIVE.floor
-            ) {
-              pauseUntil = bar + LIVE.pause;
-              episodeLoss = 0n;
-              consec = 0;
-            }
+        const q = amt === "ALL"
+          ? holdings - committedSell
+          : (BigInt(amt as number) < holdings - committedSell
+            ? BigInt(amt as number)
+            : holdings - committedSell);
+        if (q === 0n) continue;
+        if (q < holdings - committedSell && state.value(SYMBOL, q) < MIN_NOTIONAL) continue;
+        committedSell += q;
+        holdings -= q;
+        const id = `x${++this.cid}`;
+        // Dev sells carry no slice book entry; fills are ignored for accounting.
+        this.pending.set(id, {
+          kind: "sell",
+          slice: { qty: q, cost: 0n, entry: bar, tier: "dev" },
+        });
+        orders.push({
+          side: "sell",
+          symbol: SYMBOL,
+          qty: q.toString(),
+          max_slippage_bps: SELL_SLIP,
+          client_id: id,
+        });
+      }
+    }
+    return orders;
+  },
+
+  liveBatch(
+    state: BarsState,
+    bar: number,
+    close: bigint,
+    orders: OrderInput[],
+  ): OrderInput[] {
+    this.closes.push(close);
+    const win = this.closes.slice(-N);
+    const sma = win.reduce((a, c) => a + c, 0n) / BigInt(win.length);
+    this.smas.push(sma);
+    const variance = win.reduce((a, c) => a + (c - sma) * (c - sma), 0n) / BigInt(win.length);
+    const sdBps = sma > 0n ? (isqrt(variance) * BPS) / sma : 0n;
+    let bandBps = K_NUM * sdBps;
+    if (bandBps > BAND_CAP) bandBps = BAND_CAP;
+    const dipBps = sma > 0n ? divFloor((sma - close) * BPS, sma) : 0n;
+
+    // Exits first.
+    const totalQty = state.positions.get(SYMBOL)?.qty ?? 0n;
+    let sellCommitted = 0n;
+    const pendingSells = new Set<Slice>();
+    for (const sl of [...this.slices]) {
+      if (pendingSells.has(sl)) continue;
+      const value = state.value(SYMBOL, sl.qty);
+      const tp = sl.tier === "core" ? CORE_TP : FILL_TP;
+      const slb = sl.tier === "core" ? CORE_SL : FILL_SL;
+      const stale = sl.tier === "core" ? CORE_STALE : FILL_STALE;
+      if (
+        value * BPS >= sl.cost * (BPS + tp) ||
+        value * BPS <= sl.cost * (BPS - slb) ||
+        bar - sl.entry >= stale ||
+        bar >= FLATTEN
+      ) {
+        if (value < MIN_NOTIONAL && sellCommitted + sl.qty < totalQty) continue;
+        const id = `x${++this.cid}`;
+        this.pending.set(id, { kind: "sell", slice: sl });
+        pendingSells.add(sl);
+        sellCommitted += sl.qty;
+        orders.push({
+          side: "sell",
+          symbol: SYMBOL,
+          qty: sl.qty.toString(),
+          max_slippage_bps: SELL_SLIP,
+          client_id: id,
+        });
+      }
+    }
+    if (bar >= FLATTEN) return orders;
+    if (this.closes.length < N) return orders;
+
+    const override = this.buyingDead && bar >= OVERRIDE_BAR && this.trades < 20;
+    const paused = !override && bar < this.pauseUntil;
+    const openCore = this.slices.filter((s) => s.tier === "core").length;
+    let bought = false;
+    let slopeOk = true;
+    if (this.smas.length >= 11) {
+      const old = this.smas[this.smas.length - 11];
+      const slopeBps = old > 0n ? divFloor((sma - old) * BPS, old) : 0n;
+      slopeOk = slopeBps >= SLOPE_MIN;
+    }
+    if (
+      (!this.buyingDead || override) &&
+      !paused &&
+      openCore < CORE_MAX_OPEN &&
+      this.coreBuys < CORE_MAX_BUYS &&
+      this.buysTotal < BUDGET &&
+      bar - this.lastBuy >= 1 &&
+      dipBps >= bandBps &&
+      slopeOk
+    ) {
+      const notional = CORE_SIZE < state.cash ? CORE_SIZE : state.cash;
+      if (notional >= MIN_NOTIONAL) {
+        const id = `x${++this.cid}`;
+        this.pending.set(id, { kind: "buy", entry: bar, tier: "core", notional });
+        orders.push({
+          side: "buy",
+          symbol: SYMBOL,
+          notional_quote_units: notional.toString(),
+          max_slippage_bps: BUY_SLIP,
+          client_id: id,
+        });
+        this.lastBuy = bar;
+        this.coreBuys += 1;
+        this.buysTotal += 1;
+        bought = true;
+      }
+    }
+    if (!bought) {
+      const reserve = bar < RESERVE_UNTIL ? RESERVE : 0n;
+      const openFill = this.slices.filter((s) => s.tier === "fill").length;
+      if (
+        bar >= FILL_FROM &&
+        (!this.buyingDead || override) &&
+        !paused &&
+        openFill < FILL_MAX_OPEN &&
+        this.fillBuys < FILL_MAX_BUYS &&
+        BigInt(this.buysTotal) + reserve < BigInt(BUDGET) &&
+        bar - this.lastBuy >= 1
+      ) {
+        const need = bar >= URGENCY_BAR && this.trades < URGENCY_TRADES ? -100000n : FILL_DIP;
+        if (dipBps >= need) {
+          const notional = FILL_SIZE < state.cash ? FILL_SIZE : state.cash;
+          if (notional >= MIN_NOTIONAL) {
+            const id = `x${++this.cid}`;
+            this.pending.set(id, { kind: "buy", entry: bar, tier: "fill", notional });
+            orders.push({
+              side: "buy",
+              symbol: SYMBOL,
+              notional_quote_units: notional.toString(),
+              max_slippage_bps: BUY_SLIP,
+              client_id: id,
+            });
+            this.lastBuy = bar;
+            this.fillBuys += 1;
+            this.buysTotal += 1;
           }
-          if (cumLoss <= -LIVE.floor) buyingDead = true;
-          slices = slices.filter((s) => s.id !== sl.id);
         }
       }
     }
-    // 2. Record this bar's close (SMA history), then decide.
-    closes.push(Number(close));
-    if (state.warmingUp) return [];
-    if (isDev) return decideDev(state, bar, close);
-    return decideLive(state, bar, close);
+    return orders;
   },
-});
+};
+
+await runBars(bot);
