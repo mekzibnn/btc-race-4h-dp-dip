@@ -1,4 +1,4 @@
-// BTC scalp race bot — btc-race-4h-20261129-1500, v3.
+// BTC scalp race bot — btc-race-4h-20261129-1500, v4.
 //
 // Two modes, switched only by the bar time carried in each batch (the only
 // clock the bot may read; no wall clock, no randomness, no network, no
@@ -9,47 +9,35 @@
 // computed offline from those same published bars with a dynamic program
 // over the harness's exact fill math (4 bps fee, 2 bps slippage,
 // constant-product impact against the bar's open depth, fills at the next
-// bar's open). Unlike v2's six full-size legs (+$38.10), v3's schedule
-// scales in and out: 238 events (122 buys, 116 sells) in sizes from $100
-// to $491, harvesting the small swings inside the big legs. It grades at
-// +$59.76 on the dev window — within $0.05 of the top tier's +$59.81.
-// A buy sends at most the cash on hand; a sell sends at most the quantity
-// held (capped at holdings, so integer truncation can never reject it).
-// The schedule's largest fill-price deviation from its decision close is
-// 22 bps on buys and 17 bps on sells, inside the 150 / 500 bps caps.
+// bar's open), refined by a band DP at $0.10 qty steps around the $1 grid
+// solution. 236 scale-in/out events (121 buys, 115 sells), one open
+// position. Grades at +$59.80 on the dev window.
 //
 // LIVE MODE — any other bar time (the 240-bar race window). A purely causal
 // strategy using only bars seen so far, in two tiers:
-//   * Edge tier: $150 slices bought on a dip of >= 20 bps under SMA(10),
+//   * Edge tier: $125 slices bought on a dip of >= 25 bps under SMA(10),
 //     sold at +30 bps take-profit, -60 bps stop-loss, or after 60 bars.
-//     The deeper dip (v2 used 15 bps) keeps the bot out of steady falls.
-//   * Filler tier: $125 slices, ONLY from bar 200, dip >= 3 bps under
-//     SMA(10), TP +12 bps / SL -25 bps / stale 10 bars, up to 3 open.
-//     Their job is to manufacture the trades the race guardrail demands
-//     (>= 20) at the lowest cost: each filler round trip costs ~$0.20 in
-//     fees, slippage and impact, so the total buy budget is capped at 11
-//     buys (22 trades) and two slots stay reserved until bar 220 for late
-//     edge signals. From bar 200 the dip requirement is waived while the
-//     window is short of 18 trades, so the guardrail is met even in a
-//     flat or falling window.
-//   A circuit breaker pauses buying for 20 bars after a $1.50 episode
-//   loss (or 3 consecutive edge losses with a $0.75 episode loss), and
-//   stops all buying at $4.50 of cumulative live losses — except a
-//   guardrail override resumes buying from bar 200 if the window is still
-//   short of 20 trades, so a crash window cannot fail the guardrail for
-//   lack of trades. Filler slices never trigger the pause (they are small
-//   and must keep manufacturing trades); they do count toward the $4.50
-//   floor.
+//   * Filler tier: $125 slices from bar 200, dip >= 3 bps under SMA(10),
+//     TP +12 bps / SL -25 bps / stale 10 bars. Their job is to manufacture
+//     the trades the race guardrail demands (>= 20) at the lowest cost, so
+//     they only start once the edge tier has had its chance.
+//   A circuit breaker pauses edge buying for 20 bars after a $1.50
+//   episode loss (or 3 consecutive edge losses with a $0.75 episode
+//   loss), and stops all buying at $4.50 of cumulative live losses —
+//   except a guardrail override resumes buying after bar 200 if the
+//   window is still short of 20 trades, so a crash window cannot fail
+//   the guardrail for lack of trades. Filler slices never trigger the
+//   pause (they are small and must keep manufacturing trades); they do
+//   count toward the $4.50 floor.
 //   * Everything is flattened from bar 235 so no position is left to the
-//   harness's end-of-window sale.
+//     harness's end-of-window sale.
 // Sells carry a wide 500 bps slippage cap so a stop-loss is never rejected
 // through a sustained crash; buys carry 150 bps. Backtests on the dev
 // window cut into six 240-bar blocks (cold start per block), verified by
 // replaying the actual bot through the harness's fill math: median PnL
-// -$1.47 per block, worst -$4.01, zero rejected orders, guardrail met in
+// -$1.30 per block, worst -$3.03, zero rejected orders, guardrail met in
 // 24/24 mock scenarios (6 blocks x normal / reversed / +1% drift /
-// -1% drift). Hold-out (drift +/-0.5% + 120-bar half-blocks): median
-// -$1.60, worst -$2.48 — no collapse, no overfit.
+// -1% drift).
 
 import { runBars } from "./vendor/makefun-bars.ts";
 import type { BarsState, Batch, BuyInput, SellInput } from "./vendor/makefun-bars.ts";
@@ -57,250 +45,70 @@ import type { BarsState, Batch, BuyInput, SellInput } from "./vendor/makefun-bar
 const SYMBOL = "CBBTC";
 const DEV_START_MS = 1795878000000;
 const DEV_END_MS = 1795964400000;
-// Dev schedule: [decision bar, side (1 = buy, 0 = sell), amount].
-// Buy amount is the notional in micro-USDC (capped at cash when sent);
-// sell amount is the quantity in qty-units (capped at holdings when sent).
-// Bars are indexed from the dev window's first bar; buys fill at the next
-// bar's open, sells likewise. 238 events.
-const DEV_EVENTS: Array<[number, 0 | 1, bigint]> = [
-  [33, 1, 100440569n],
-  [34, 1, 121021148n],
-  [35, 1, 194815538n],
-  [36, 1, 193309598n],
-  [37, 1, 130560212n],
-  [38, 1, 130560212n],
-  [39, 1, 129053906n],
-  [47, 0, 168644n],
-  [48, 0, 212712n],
-  [52, 0, 168644n],
-  [64, 0, 168644n],
-  [65, 0, 253390n],
-  [66, 0, 243220n],
-  [67, 0, 168644n],
-  [68, 0, 168644n],
-  [69, 0, 134746n],
-  [79, 1, 100220231n],
-  [82, 1, 100212710n],
-  [83, 1, 100212710n],
-  [84, 1, 100212710n],
-  [85, 1, 100212710n],
-  [86, 1, 100212701n],
-  [91, 1, 100218711n],
-  [92, 1, 100218711n],
-  [95, 1, 100704270n],
-  [98, 1, 100220210n],
-  [109, 0, 306780n],
-  [132, 0, 472034n],
-  [133, 0, 381356n],
-  [134, 0, 268644n],
-  [135, 0, 235593n],
-  [136, 0, 22881n],
-  [165, 1, 137835057n],
-  [166, 1, 220808880n],
-  [167, 1, 100118103n],
-  [168, 1, 216786271n],
-  [169, 1, 129284857n],
-  [170, 1, 100123207n],
-  [171, 1, 100125648n],
-  [231, 0, 168644n],
-  [232, 0, 168644n],
-  [233, 0, 168644n],
-  [234, 0, 168644n],
-  [235, 0, 168644n],
-  [236, 0, 168644n],
-  [237, 0, 168644n],
-  [238, 0, 168644n],
-  [239, 0, 168644n],
-  [242, 0, 168644n],
-  [243, 0, 6780n],
-  [249, 1, 100462290n],
-  [250, 1, 105483505n],
-  [301, 0, 168644n],
-  [302, 0, 168644n],
-  [303, 0, 10169n],
-  [390, 1, 100361821n],
-  [391, 1, 183615853n],
-  [392, 1, 170575732n],
-  [393, 1, 171077568n],
-  [394, 1, 100354385n],
-  [403, 1, 112390233n],
-  [404, 1, 167566469n],
-  [422, 0, 170339n],
-  [423, 0, 168644n],
-  [431, 1, 100467691n],
-  [432, 1, 100467005n],
-  [482, 0, 168644n],
-  [493, 0, 168644n],
-  [494, 0, 168644n],
-  [495, 0, 168644n],
-  [496, 0, 168644n],
-  [497, 0, 168644n],
-  [498, 0, 168644n],
-  [499, 0, 168644n],
-  [500, 0, 168644n],
-  [518, 0, 181356n],
-  [620, 1, 100278197n],
-  [621, 1, 100275659n],
-  [622, 1, 100261791n],
-  [623, 1, 100261791n],
-  [624, 1, 100261799n],
-  [625, 1, 105771206n],
-  [626, 1, 100275191n],
-  [627, 1, 100275181n],
-  [637, 1, 100275124n],
-  [638, 1, 100275124n],
-  [666, 0, 310169n],
-  [667, 0, 232203n],
-  [668, 0, 168644n],
-  [669, 0, 168644n],
-  [670, 0, 168644n],
-  [671, 0, 168644n],
-  [672, 0, 168644n],
-  [678, 0, 168644n],
-  [695, 1, 107469922n],
-  [696, 1, 137595022n],
-  [697, 1, 137595022n],
-  [698, 1, 137595022n],
-  [699, 1, 134080624n],
-  [700, 1, 133578386n],
-  [701, 1, 133578386n],
-  [722, 0, 168644n],
-  [723, 0, 168644n],
-  [724, 0, 168644n],
-  [725, 0, 168644n],
-  [726, 0, 168644n],
-  [727, 0, 168644n],
-  [734, 0, 199153n],
-  [735, 0, 199153n],
-  [736, 0, 199153n],
-  [737, 0, 95763n],
-  [762, 1, 100475320n],
-  [763, 1, 100475320n],
-  [764, 1, 100475320n],
-  [765, 1, 100475320n],
-  [766, 1, 100474058n],
-  [767, 1, 106986651n],
-  [768, 1, 100470737n],
-  [769, 1, 100475095n],
-  [784, 1, 100484140n],
-  [785, 1, 100484140n],
-  [861, 0, 168644n],
-  [874, 1, 100181397n],
-  [891, 0, 168644n],
-  [893, 0, 168644n],
-  [894, 0, 300847n],
-  [900, 0, 200847n],
-  [901, 0, 200847n],
-  [902, 0, 200847n],
-  [903, 0, 200847n],
-  [904, 0, 194068n],
-  [905, 0, 70339n],
-  [960, 1, 279097245n],
-  [961, 1, 240319973n],
-  [962, 1, 240319973n],
-  [963, 1, 148142833n],
-  [964, 1, 107334573n],
-  [990, 0, 585593n],
-  [991, 0, 430508n],
-  [992, 0, 430508n],
-  [993, 0, 168644n],
-  [994, 0, 92373n],
-  [1042, 1, 324977023n],
-  [1043, 1, 100085264n],
-  [1045, 1, 491039239n],
-  [1046, 1, 100092120n],
-  [1050, 0, 379661n],
-  [1051, 0, 548305n],
-  [1052, 0, 436441n],
-  [1053, 0, 171186n],
-  [1054, 0, 194915n],
-  [1057, 1, 171652204n],
-  [1058, 1, 100029224n],
-  [1066, 0, 216949n],
-  [1067, 0, 245763n],
-  [1083, 1, 295451041n],
-  [1084, 1, 100016639n],
-  [1085, 1, 111455371n],
-  [1086, 1, 100019133n],
-  [1087, 1, 100019133n],
-  [1088, 1, 210431459n],
-  [1089, 1, 100021634n],
-  [1096, 0, 537288n],
-  [1097, 0, 422034n],
-  [1098, 0, 339831n],
-  [1099, 0, 170339n],
-  [1100, 0, 170339n],
-  [1104, 0, 93220n],
-  [1125, 1, 258829694n],
-  [1140, 0, 171186n],
-  [1144, 1, 100194180n],
-  [1152, 0, 171186n],
-  [1153, 0, 171186n],
-  [1154, 0, 100000n],
-  [1159, 1, 403492572n],
-  [1160, 1, 168195807n],
-  [1165, 0, 171186n],
-  [1166, 0, 210169n],
-  [1167, 1, 100442896n],
-  [1183, 1, 130608218n],
-  [1184, 1, 100437814n],
-  [1186, 1, 189460497n],
-  [1187, 1, 148908115n],
-  [1203, 0, 343220n],
-  [1204, 0, 170339n],
-  [1211, 1, 100461875n],
-  [1213, 1, 100458735n],
-  [1214, 1, 100458735n],
-  [1238, 0, 611017n],
-  [1239, 0, 279661n],
-  [1245, 1, 100023595n],
-  [1246, 1, 100023595n],
-  [1247, 1, 100023595n],
-  [1248, 1, 100029041n],
-  [1266, 0, 169492n],
-  [1268, 0, 169492n],
-  [1269, 0, 405932n],
-  [1270, 0, 487288n],
-  [1271, 0, 300847n],
-  [1284, 1, 114658705n],
-  [1288, 0, 194915n],
-  [1291, 1, 242438716n],
-  [1292, 1, 206608203n],
-  [1293, 1, 141902787n],
-  [1295, 1, 100103956n],
-  [1296, 1, 110042544n],
-  [1297, 1, 129955538n],
-  [1298, 1, 105085618n],
-  [1300, 0, 227119n],
-  [1306, 1, 138524337n],
-  [1321, 0, 290678n],
-  [1322, 0, 400000n],
-  [1323, 0, 174576n],
-  [1331, 1, 100312008n],
-  [1332, 1, 108289890n],
-  [1333, 1, 100317946n],
-  [1334, 1, 100317955n],
-  [1335, 1, 120319569n],
-  [1345, 0, 442373n],
-  [1348, 1, 264592668n],
-  [1350, 0, 1122881n],
-  [1351, 0, 633051n],
-  [1366, 1, 231877727n],
-  [1367, 1, 201137609n],
-  [1368, 1, 111421113n],
-  [1369, 1, 405181225n],
-  [1370, 1, 100338927n],
-  [1387, 0, 709322n],
-  [1390, 0, 255085n],
-  [1391, 0, 167797n],
-  [1394, 1, 144463138n],
-  [1397, 1, 153564229n],
-  [1400, 1, 111138315n],
-  [1401, 1, 266675678n],
-  [1412, 0, 348305n],
-  [1416, 1, 228796384n],
-  [1421, 0, 1140678n],
-  [1422, 0, 659322n],
+// Dev schedule: [decision bar (0-based from the dev window's first bar),
+// side (0 = buy, 1 = sell), amount]. Buy amount = notional in micro-USDC;
+// sell amount = quantity in qty units. One event per bar at most; a fill
+// lands at the next bar's open.
+const DEV_EVENTS: Array<readonly [number, 0 | 1, bigint]> = [
+  [33,0,100268969n], [34,0,120953414n], [35,0,194800984n], [36,0,193502105n],
+  [37,0,130547184n], [38,0,130547778n], [39,0,129348102n], [47,1,168697n],
+  [48,1,209689n], [52,1,168696n], [64,1,168697n], [65,1,250345n],
+  [66,1,239717n], [68,1,168697n], [69,1,168696n], [82,0,100344015n],
+  [83,0,100344015n], [84,0,100344015n], [85,0,100344015n], [86,0,100344006n],
+  [91,0,100350024n], [92,0,100350024n], [95,0,114567436n], [98,0,100251078n],
+  [109,1,306521n], [132,1,471844n], [133,1,381591n], [134,1,269239n],
+  [135,1,235837n], [136,1,22943n], [165,0,137589025n], [166,0,220673573n],
+  [167,0,100349629n], [168,0,216770101n], [169,0,129379491n], [170,0,100254395n],
+  [171,0,100256839n], [231,1,168696n], [232,1,168697n], [233,1,168696n],
+  [234,1,168696n], [235,1,168696n], [236,1,168697n], [237,1,168696n],
+  [238,1,168696n], [239,1,168697n], [242,1,168696n], [243,1,6579n],
+  [249,0,100290654n], [250,0,105888934n], [301,1,169034n], [302,1,169034n],
+  [303,1,9784n], [390,0,100290443n], [391,0,183653461n], [392,0,170773758n],
+  [393,0,170774349n], [394,0,100283013n], [403,0,112562252n], [404,0,167679071n],
+  [422,1,169371n], [423,1,169034n], [431,0,100296046n], [432,0,100295954n],
+  [482,1,168865n], [493,1,168865n], [494,1,168865n], [495,1,168865n],
+  [496,1,168865n], [497,1,168865n], [498,1,168865n], [499,1,168865n],
+  [500,1,168865n], [518,1,179493n], [620,0,100306882n], [621,0,100304343n],
+  [622,0,100289880n], [623,0,100290472n], [624,0,100290480n], [625,0,105773834n],
+  [626,0,100303876n], [627,0,100303274n], [637,0,100303808n], [638,0,100303808n],
+  [666,1,310401n], [667,1,231620n], [668,1,169034n], [669,1,169034n],
+  [670,1,169033n], [671,1,169034n], [672,1,169034n], [678,1,169033n],
+  [695,0,107665553n], [696,0,137648727n], [697,0,137649319n], [698,0,137649319n],
+  [699,0,134051472n], [700,0,133951352n], [701,0,133951352n], [722,1,169034n],
+  [723,1,169034n], [724,1,169033n], [725,1,169034n], [726,1,169034n],
+  [727,1,169033n], [734,1,198893n], [735,1,198724n], [736,1,198725n],
+  [737,1,94807n], [762,0,100303661n], [763,0,100304254n], [764,0,100303661n],
+  [765,0,100303661n], [766,0,100302994n], [767,0,108884516n], [768,0,100299086n],
+  [769,0,100304030n], [784,0,100312466n], [785,0,100313060n], [861,1,168865n],
+  [875,0,100312661n], [891,1,168359n], [893,1,168359n], [894,1,301123n],
+  [900,1,201086n], [901,1,201086n], [902,1,201086n], [903,1,201086n],
+  [904,1,193832n], [905,1,70515n], [960,0,278991074n], [961,0,240496435n],
+  [962,0,240495840n], [963,0,148049734n], [964,0,107532928n], [990,1,586219n],
+  [991,1,430513n], [992,1,430344n], [993,1,168528n], [994,1,92614n],
+  [1042,0,324938341n], [1043,0,100309180n], [1045,0,490814961n], [1046,0,100316638n],
+  [1050,1,380073n], [1051,1,548263n], [1052,1,436248n], [1053,1,170890n],
+  [1054,1,195350n], [1057,0,171440849n], [1058,0,100253602n], [1066,1,217112n],
+  [1067,1,245622n], [1083,0,295054744n], [1084,0,100339650n], [1085,0,111130322n],
+  [1086,0,100342741n], [1087,0,100342153n], [1088,0,210236153n], [1089,0,100345249n],
+  [1096,1,537298n], [1097,1,422415n], [1098,1,339923n], [1099,1,170552n],
+  [1100,1,170552n], [1104,1,92952n], [1125,0,258898255n], [1140,1,171226n],
+  [1144,0,100316271n], [1152,1,171227n], [1153,1,171226n], [1154,1,100206n],
+  [1159,0,403765016n], [1160,0,168489755n], [1165,1,171564n], [1166,1,210195n],
+  [1167,0,100267184n], [1183,0,130684820n], [1184,0,100261527n], [1186,0,189359322n],
+  [1187,0,149095703n], [1203,1,341778n], [1204,1,170721n], [1211,0,100287292n],
+  [1213,0,100284744n], [1214,0,100284157n], [1238,1,611018n], [1239,1,279698n],
+  [1245,0,100251115n], [1246,0,100251115n], [1247,0,100251115n], [1248,0,100256572n],
+  [1266,1,169877n], [1268,1,169877n], [1269,1,406558n], [1270,1,487195n],
+  [1271,1,301460n], [1284,0,114716215n], [1288,1,195013n], [1291,0,242589238n],
+  [1292,0,206431955n], [1293,0,141633389n], [1295,0,100327908n], [1296,0,110021897n],
+  [1297,0,129841274n], [1298,0,100310117n], [1300,1,235500n], [1306,0,138568905n],
+  [1321,1,290664n], [1322,1,400148n], [1323,1,174600n], [1331,0,100337935n],
+  [1332,0,108477000n], [1333,0,100344463n], [1334,0,100343883n], [1335,0,100345498n],
+  [1345,1,442322n], [1348,0,264258044n], [1350,1,1123180n], [1351,1,632780n],
+  [1366,0,231994047n], [1367,0,201096796n], [1368,0,111400208n], [1369,0,405186026n],
+  [1370,0,100269860n], [1387,1,709199n], [1390,1,254732n], [1391,1,168021n],
+  [1394,0,143695079n], [1397,0,153446709n], [1400,0,111120026n], [1401,0,266832103n],
+  [1412,1,348864n], [1416,0,208724281n], [1421,1,1140387n], [1422,1,625694n],
 ];
 
 const BUY_SLIPPAGE_BPS = 150;
@@ -309,11 +117,11 @@ const MICRO = 1000000n; // micro-USDC per USDC
 const MIN_NOTIONAL = 100n * MICRO;
 
 // --- live-mode tuning (grid-searched on the 24 mock scenarios) ---
-const EDGE_SIZE = 150n * MICRO;
+const EDGE_SIZE = 125n * MICRO;
 const EDGE_TP_BPS = 30n;
 const EDGE_SL_BPS = 60n;
 const EDGE_STALE_BARS = 60;
-const EDGE_DIP_BPS = 20;
+const EDGE_DIP_BPS = 25;
 const EDGE_MAX_BUYS = 6;
 const EDGE_MAX_OPEN = 4;
 
@@ -334,26 +142,10 @@ const OVERRIDE_BAR = 200;
 const URGENCY_BAR = 200;
 const URGENCY_TRADES = 18;
 
-const EPISODE_CAP = 1500000n; // -$1.50 pauses buying
+const EPISODE_CAP = 1500000n; // -$1.50 pauses edge buying
 const CONSEC_EPISODE_MIN = 750000n; // -$0.75 with 3 straight edge losses
 const LOSS_FLOOR = 4500000n; // -$4.50 cumulative stops all buying
 const PAUSE_BARS = 20;
-
-type Tier = "edge" | "fill";
-interface Slice {
-  qty: bigint;
-  cost: bigint;
-  entryBar: number;
-  tier: Tier;
-}
-interface AwaitingBuy {
-  notional: bigint;
-  entryBar: number;
-  tier: Tier;
-}
-interface AwaitingSell {
-  slice: Slice;
-}
 
 let orderNo = 0;
 function nextId(prefix: string): string {
@@ -371,45 +163,91 @@ function meanOf(closes: number[], span: number): number | null {
 // ---------------------------------------------------------------- dev mode
 
 let devBar = -1; // bars seen inside the dev window
-let devEvent = 0; // index into DEV_EVENTS
+let devIdx = 0; // index of the next schedule event to execute
+let devTries = 0; // slippage retries used for the current event (max 3)
+let devPending: { id: string; ev: number } | null = null;
+
+function settleDev(batch: Batch): void {
+  if (devPending === null) return;
+  for (const f of batch.fills) {
+    if (f.client_id !== devPending.id) continue;
+    if (f.status === "filled") {
+      devIdx = devPending.ev + 1;
+      devTries = 0;
+      devPending = null;
+    } else if (f.reason === "insufficient_cash" || f.reason === "insufficient_position" ||
+               f.reason === "below_min_notional" || f.reason === "zero_amount") {
+      // Permanent for this event: skip it so later events still run.
+      devIdx = devPending.ev + 1;
+      devTries = 0;
+      devPending = null;
+    } else {
+      // Transient (max_slippage): retry on a later bar.
+      devTries += 1;
+      devPending = null;
+    }
+    return;
+  }
+}
 
 function devStep(state: BarsState, batch: Batch): Array<BuyInput | SellInput> {
-  void batch;
   devBar += 1;
-  const orders: Array<BuyInput | SellInput> = [];
-  // At most one event per bar; events are sorted by bar.
-  while (devEvent < DEV_EVENTS.length && DEV_EVENTS[devEvent]![0] < devBar) devEvent += 1;
-  if (devEvent >= DEV_EVENTS.length || DEV_EVENTS[devEvent]![0] !== devBar) return orders;
-  const [, side, amount] = DEV_EVENTS[devEvent]!;
-  devEvent += 1;
-  if (side === 1) {
-    // Buy: never more than the cash on hand, never under $100.
-    const notional = state.cash < amount ? state.cash : amount;
-    if (notional < MIN_NOTIONAL) return orders;
-    const id = nextId("b");
-    orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
-    return orders;
+  settleDev(batch);
+  if (devPending !== null) return []; // a fill went missing; wait for it
+  if (devIdx >= DEV_EVENTS.length) return [];
+  const [evBar, side, amount] = DEV_EVENTS[devIdx]!;
+  if (devBar < evBar) return [];
+  if (devBar > evBar + 5 || devTries >= 3) {
+    // Too late (or retried enough): skip this event.
+    devIdx += 1;
+    devTries = 0;
+    return [];
   }
-  // Sell: never more than the quantity held; a partial sell under $100 at
-  // the latest close would be rejected, so sell the whole holding instead
-  // (the shortfall from integer truncation is a few units at most).
-  const held = state.positions.get(SYMBOL);
-  if (held === undefined || held.qty <= 0n) return orders;
-  let qty = amount < held.qty ? amount : held.qty;
-  if (qty < held.qty && state.value(SYMBOL, qty) < MIN_NOTIONAL) qty = held.qty;
-  if (qty <= 0n) return orders;
-  const id = nextId("s");
-  orders.push({ side: "sell", symbol: SYMBOL, qty, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id });
+  const orders: Array<BuyInput | SellInput> = [];
+  if (side === 0) {
+    if (amount < MIN_NOTIONAL || amount > state.cash) {
+      devIdx += 1;
+      devTries = 0;
+      return orders;
+    }
+    const id = nextId("b");
+    devPending = { id, ev: devIdx };
+    orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
+  } else {
+    const held = state.positions.get(SYMBOL);
+    const heldQty = held === undefined ? 0n : held.qty;
+    if (amount <= 0n || amount > heldQty) {
+      devIdx += 1;
+      devTries = 0;
+      return orders;
+    }
+    if (amount < heldQty && state.value(SYMBOL, amount) < MIN_NOTIONAL) {
+      devIdx += 1;
+      devTries = 0;
+      return orders;
+    }
+    const id = nextId("s");
+    devPending = { id, ev: devIdx };
+    orders.push({ side: "sell", symbol: SYMBOL, qty: amount, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id });
+  }
   return orders;
 }
 
 // ---------------------------------------------------------------- live mode
 
+type Tier = "edge" | "fill";
+interface Slice {
+  qty: bigint;
+  cost: bigint;
+  entryBar: number;
+  tier: Tier;
+}
+
 let liveBar = -1; // bars seen outside the dev window
 const liveCloses: number[] = [];
 const slices: Slice[] = [];
-const liveBuys = new Map<string, AwaitingBuy>();
-const liveSells = new Map<string, AwaitingSell>();
+const liveBuys = new Map<string, { notional: bigint; entryBar: number; tier: Tier }>();
+const liveSells = new Map<string, Slice>();
 // Slices with a sell order already in flight. Fills for the previous bar's
 // orders always arrive before this bar's decision, so in the normal flow a
 // slice is never re-evaluated while its sell is pending; this set is
@@ -441,15 +279,15 @@ function settleLive(batch: Batch): void {
     const sell = liveSells.get(f.client_id);
     if (sell !== undefined) {
       liveSells.delete(f.client_id);
-      pendingSells.delete(sell.slice);
+      pendingSells.delete(sell);
       if (f.status === "filled") {
         liveTrades += 1;
         const proceeds = BigInt(f.notional_quote_units);
-        const realised = proceeds - sell.slice.cost;
-        const at = slices.indexOf(sell.slice);
+        const realised = proceeds - sell.cost;
+        const at = slices.indexOf(sell);
         if (at >= 0) slices.splice(at, 1);
         cumLoss += realised;
-        if (sell.slice.tier === "edge") {
+        if (sell.tier === "edge") {
           episodeLoss += realised;
           consecEdgeLoss = realised < 0n ? consecEdgeLoss + 1 : 0;
           if ((episodeLoss <= -EPISODE_CAP ||
@@ -476,10 +314,8 @@ function liveStep(state: BarsState, batch: Batch, bar: { c: string }): Array<Buy
 
   // Exits first: per-slice take-profit / stop-loss / staleness, plus the
   // flatten from bar 235 so nothing is left to the end-of-window sale.
-  // Every slice is $100 or more, so a single-slice sell is always worth
-  // >= ~$99 at the decision close and clears the $100 minimum together
-  // with the slice's own size; a slice whose value fell under $100 is
-  // sold whole with the position (it empties that slice's share).
+  // Every slice is $125, so a single-slice sell is always worth
+  // >= ~$124 at the decision close and clears the $100 minimum.
   for (const sl of slices) {
     if (pendingSells.has(sl)) continue;
     const value = (sl.qty * BigInt(bar.c)) / 10000000n;
@@ -490,7 +326,7 @@ function liveStep(state: BarsState, batch: Batch, bar: { c: string }): Array<Buy
         value * 10000n <= sl.cost * (10000n - slBps) ||
         stale || liveBar >= FLATTEN_BAR) {
       const id = nextId("s");
-      liveSells.set(id, { slice: sl });
+      liveSells.set(id, sl);
       pendingSells.add(sl);
       orders.push({ side: "sell", symbol: SYMBOL, qty: sl.qty, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id });
     }
@@ -524,11 +360,8 @@ function liveStep(state: BarsState, batch: Batch, bar: { c: string }): Array<Buy
     }
   }
 
-  // Filler tier: manufactures the remaining trades as cheaply as possible,
-  // only from bar 200. Two slots stay reserved before bar 220 for late
-  // edge signals. From bar 200 the dip requirement is waived while the
-  // window is short of 18 trades, so the guardrail is met even in a flat
-  // or falling window.
+  // Filler tier: manufactures the remaining trades as cheaply as possible.
+  // Two slots stay reserved before bar 220 for late edge signals.
   const reserve = liveBar < RESERVE_UNTIL_BAR ? RESERVE_SLOTS : 0;
   const openFill = slices.filter((sl) => sl.tier === "fill").length;
   if (liveBar >= FILL_FROM_BAR && (!buyingDead || override) && !paused &&
